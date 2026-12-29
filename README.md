@@ -11,7 +11,7 @@ Many Dual-Mode monitors (`4K 160 / FHD 320`, `5K 165 / QHD 330`, `QHD 540 / HD 7
 > [!WARNING]
 > **Evidence & Safety Notice:** **KTC M27P6S** and **KTC M27P6** have been **verified live on physical hardware** so far. The remaining models are currently **100% static firmware analysis** awaiting first read-only confirmation from owners. **Always run a read-only check (`-Mode status` / ping) before sending any volatile write**, and never send unverified register writes or factory/ISP/OTA commands (`0xDD`, `0x82` SET, `0x7B` SET, arbitrary `0xCC` / `0x3B`). Proprietary firmware `.bin` dumps are **not** included in this repository.
 
-> <sub>**Author's Note:** This research and these scripts were developed primarily with AI (Google Antigravity) through static firmware reverse engineering and live probing on **KTC M27P6S** (`EUR-1.0.1` / `SKG27AE`), with the fix also confirmed working on **KTC M27P6** (`SKG2774`). Other monitors listed here have not yet been physically tested and rely on static analysis until verified by owners.</sub>
+> <sub>**Author's Note:** This research and these scripts were developed primarily with AI (Google Antigravity) through static firmware reverse engineering and live probing on the author's **KTC M27P6S** (`EUR-1.0.1` / `SKG27AE`), the only monitor physically owned by the author. Other models are tested and verified by other owners — see the **Status** column in the table below.</sub>
 
 ---
 
@@ -20,7 +20,7 @@ Many Dual-Mode monitors (`4K 160 / FHD 320`, `5K 165 / QHD 330`, `QHD 540 / HD 7
 | Monitor | Dual-Mode | SoC / Pipes | EDID | Status | Fix Guide & Script | Firmware RE |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **KTC M27P6S** | `4K 160` / `FHD 320` | `MT9802` (`MST9U6`, 2-pipe) | `SKG27AE` | **Live Verified** | [Guide](monitors/ktc-m27p6s/DUALMODE_INTEGER_SCALING_GUIDE.md) · [Script](monitors/ktc-m27p6s/ktc_hsp_integer.ps1) | [EUR-1.0.2](monitors/ktc-m27p6s/FIRMWARE_RE_EUR_1.0.2.md) |
-| **KTC M27P6** | `4K 160` / `FHD 320` | `MT9801` (`MST9U6`, 1-pipe `SC0`) | `SKG2774` | **Live Verified** | [Guide](monitors/ktc-m27p6/M27P6_INTEGER_SCALING_FIX_ANALYSIS.md) · [Daily](monitors/ktc-m27p6/m27p6_hsp_integer.ps1) · [Diag](monitors/ktc-m27p6/m27p6_hsp_integer_diag.ps1) | [USA-1.0.8](monitors/ktc-m27p6/FIRMWARE_RE_M27P6_USA_1.0.8.md) |
+| **KTC M27P6** | `4K 160` / `FHD 320` | `MT9801` (`MST9U6`, 1-pipe) | `SKG2774` | **Live Verified** | [Guide](monitors/ktc-m27p6/M27P6_INTEGER_SCALING_FIX_ANALYSIS.md) · [Daily](monitors/ktc-m27p6/m27p6_hsp_integer.ps1) · [Diag](monitors/ktc-m27p6/m27p6_hsp_integer_diag.ps1) | [USA-1.0.8](monitors/ktc-m27p6/FIRMWARE_RE_M27P6_USA_1.0.8.md) |
 | **Titan Army P275MV Plus** | `4K 160` / `FHD 320` | `MT9802` (`MST9U6`, 2-pipe) | `LHCFFFF` | Static RE | [Guide](monitors/titan-army-p275mv-plus/DUALMODE_INTEGER_SCALING_GUIDE.md) · [Script](monitors/titan-army-p275mv-plus/titan_p275mv_plus_hsp_integer.ps1) | [M001](monitors/titan-army-p275mv-plus/FIRMWARE_RE_M001.md) |
 | **LG UltraGear+ 27GM950B** | `5K 165` / `QHD 330` | `MT9811` (`MST9U7`, 4-pipe) | `GSM5CFA`/`B` | Static RE | [Guide](monitors/lg-27gm950b/DUALMODE_QHD_330HZ_INTEGER_SCALING_GUIDE.md) | [V3.6.0](monitors/lg-27gm950b/FIRMWARE_RE_V3.6.0.md) |
 | **ASUS ROG PG27AQWP-W** | `QHD 540` / `720p 720` | `RTD2739` (2-pipe `M1+S2`) | `AUS274D`/`F` | Static RE | [Guide](monitors/asus-pg27aqwp-w/DFR_720P_720HZ_INTEGER_SCALING_GUIDE.md) | [MCM107](monitors/asus-pg27aqwp-w/FIRMWARE_RE_MCM107.md) |
@@ -29,15 +29,23 @@ Many Dual-Mode monitors (`4K 160 / FHD 320`, `5K 165 / QHD 330`, `QHD 540 / HD 7
 
 Test pattern: [tanalin.com/_x/dual-mode-monitor-test/](https://tanalin.com/_x/dual-mode-monitor-test/)
 
-### KTC M27P6S (`MT9802`, `SC0 + SC1 = 0x00`)
-| Native 4K Reference (`2×2` blocks) | FHD 320Hz `2×2` Integer Scaling (`SC0 + SC1 = 0x00`) |
+<details>
+<summary><b>KTC M27P6S</b> — Native 4K Reference vs FHD 320Hz 2×2 Integer Scaling</summary>
+
+| Native 4K Reference (`2×2` blocks) | FHD 320Hz `2×2` Integer Scaling |
 | :---: | :---: |
 | ![M27P6S Native 4K Reference 2x2](monitors/ktc-m27p6s/images/fhd_integer_4k_ref_middle2.jpg) | ![M27P6S FHD 320Hz 2x2 Integer Scaling](monitors/ktc-m27p6s/images/fhd_integer_1080p_scaling_middle2.jpg) |
 
-### KTC M27P6 (`MT9801`, `SC0 = 0x00`)
-| Native 4K Reference (`2×2` blocks) | FHD 320Hz `2×2` Integer Scaling (`SC0 = 0x00`) |
+</details>
+
+<details>
+<summary><b>KTC M27P6</b> — Native 4K Reference vs FHD 320Hz 2×2 Integer Scaling</summary>
+
+| Native 4K Reference (`2×2` blocks) | FHD 320Hz `2×2` Integer Scaling |
 | :---: | :---: |
 | ![M27P6 Native 4K Reference 2x2](monitors/ktc-m27p6/images/fhd_integer_4k_ref.jpg) | ![M27P6 FHD 320Hz 2x2 Integer Scaling](monitors/ktc-m27p6/images/fhd_integer_1080p_scaling.jpg) |
+
+</details>
 
 ---
 
@@ -82,7 +90,7 @@ dualmode-integer-scaling-re/
 │   └── realtek-debug-mode.md                  # Realtek _DEBUG_MODE (0x6E/0x71 → 0x6A, 0x3A/0x3B) on RTD2739
 ├── monitors/
 │   ├── ktc-m27p6s/                            # Live Verified (SC0 + SC1 SC_BK23_16 + macro photos)
-│   ├── ktc-m27p6/                             # Live Verified (1-pipe SC0 active, daily + diag scripts + macro photos)
+│   ├── ktc-m27p6/                             # Live Verified (1-pipe active, daily + diag scripts + macro photos)
 │   ├── titan-army-p275mv-plus/                # Static RE + standalone script (awaiting live check)
 │   ├── lg-27gm950b/                           # Static RE (4-pipe MT9811, 5K/QHD 330Hz)
 │   └── asus-pg27aqwp-w/                       # Static RE (RTD2739 128B H-SU Nearest-Neighbor RAM upload)
