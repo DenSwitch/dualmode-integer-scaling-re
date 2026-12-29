@@ -365,7 +365,7 @@ Static frequency audit of `0x04xx` MMIO writes across HK-R2 `.text`:
 | **EDID Hardware ID** | **`SKG2774`** (`M27P6`, 13 active EDIDs) | `SKG27AE` (`U27LGSUQ`, 5 active EDIDs) |
 | **FHD 320Hz HDR EDID Peak** | **Clean (`Max=154`, ~1405 nits)** | Buggy (`Max=0` in FHD 320Hz EDIDs) |
 | **Dual-Mode 320Hz Blur (`XRule`)** | **Identical bug (`0x03` Bilinear @ `0x004DF74F`)** | Identical bug (`0x03` Bilinear @ `0x00541A0E`) |
-| **Integer Fix (`SC0`+`SC1` `SC_BK23_16`)** | **Identical (`0x00142316` & `0x00152316`, `0xCC` v`1.1.9`)** | Live-verified (`0x00142316` & `0x00152316`, `0xCC` v`1.2.3`) |
+| **Integer Fix (`SC0`+`SC1` `SC_BK23_16`)** | **Live Verified (`0x00142316` & `0x00152316`, `0xCC` v`1.1.9`)** | Live Verified (`0x00142316` & `0x00152316`, `0xCC` v`1.2.3`) |
 | **Panel Timing Ceiling** | `60–167 Hz` (4K) / `240–326 Hz` (FHD), `PClk max 1424 MHz` | `120–160 Hz` (4K) / `240–322 Hz` (FHD), `PClk max 1424 MHz` |
 | **Hidden `24.5"` Crop (`VCP 0xE5=2`)** | **Not present (`max = 1`)** | Present (`3520×1960` EDID `0x053760`) |
 | **`VCP 0xF4` Local Dimming** | **Direct `0..4` (no `2↔4` swap)** | Swaps `2 ↔ 4` |

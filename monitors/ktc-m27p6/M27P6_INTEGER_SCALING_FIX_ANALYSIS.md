@@ -2,7 +2,7 @@
 
 > **Target:** KTC M27P6 (`MONITOR\SKG2774`, SoC `MT9801VWQTBG M12Y` / `MST9U6`, Open Cell `M270QAN07.6`).
 > **Firmware Analyzed:** `M27P6 USA-1.0.8.bin` (`KSDA25050174`, `20250806`).
-> **Status:** **100% Static Firmware Verified** (awaiting first live read-only confirmation on a physical M27P6 unit).
+> **Status:** **Static Firmware Verified & Live Verified** (dual-pipe `SC0 + SC1` fix confirmed working on a physical KTC M27P6 unit).
 
 ---
 

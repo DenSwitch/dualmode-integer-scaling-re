@@ -29,7 +29,7 @@ On `MT9801` / `MT9802` Dual-Mode `3840×1080 @ 320 Hz`:
 On `MT9811` (`LG 27GM950B`, 4-pipe `5120×1440 @ 330 Hz`):
 - `0xCC` (`0xF1`/`0xA8`/`0xA7`) is statically proven unlocked, and `0x0044CA0B` iterates across active scaler pipes, but the exact `MT9811` `HSP` filter-bypass register bit requires a live read-only `0xA8` probe first.
 
-## Windows GPU Backend Notes (All Verified Live on KTC M27P6S)
+## Windows GPU Backend Notes (Verified Live on KTC M27P6S; Fix Also Confirmed on KTC M27P6)
 - **NVIDIA (`nvapi64.dll`):** `NvAPI_I2CWrite` / `NvAPI_I2CRead` — no Admin required.
 - **AMD (`atiadlxx.dll`, ADL2):** `ADL2_Display_DDCBlockAccess_Get` using split **Write → `80 ms` delay → Read (`[0x6F]`)** — no Admin required; works on both Ryzen iGPU and Radeon dGPU.
 - **Intel (`ControlLib.dll`, IGCL):** `ctlI2CAccess` — **requires Administrator** for writes (returns `0x40000006` otherwise).
