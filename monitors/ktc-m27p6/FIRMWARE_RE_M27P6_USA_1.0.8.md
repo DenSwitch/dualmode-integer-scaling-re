@@ -1,8 +1,8 @@
-# KTC M27P6 (Non-S) Complete Firmware Reverse Engineering Encyclopedia (`M27P6 USA-1.0.8.bin`)
+# KTC M27P6 Complete Firmware Reverse Engineering Encyclopedia (`M27P6 USA-1.0.8.bin`)
 
 > **Target:** KTC M27P6 27" 4K 160Hz / FHD 320Hz 1152-Zone Mini-LED Monitor (`MONITOR\SKG2774`, PCB `K270WD-UZ1400S7`, Main Scaler SoC `MT9801VWQTBG M12Y` / `MST9U6`, External Mini-LED LD Controller `XP7208` / `XC7000L`, Open Cell `M270QAN07.6`).
 > **Firmware Build:** `USA-1.0.8` · Build ID `KSDA25050174` · Date `20250806` (`Aug 8 2025`) · File size `3,843,996` bytes (`0x3AA79C`).
-> **Audience:** Firmware researchers, reverse engineers, and developers seeking a complete, byte-accurate technical reference of the KTC M27P6 (non-S) firmware.
+> **Audience:** Firmware researchers, reverse engineers, and developers seeking a complete, byte-accurate technical reference of the KTC M27P6 firmware.
 >
 > **Safety Legend (used throughout every table):**
 > - **`🟢 SAFE`** — Pure read-only (`GET`) or normal, reversible user setting (`SET`).
@@ -30,8 +30,14 @@
 
 ## 1. Evidence & Verification Boundary
 
-- **100% Static Firmware Reverse Engineering (`M27P6 USA-1.0.8.bin`):** Every offset, Virtual Address (`0x00200000..0x0052C3CF`), BA22 (Beyond Architecture 2 / MStar Aeon-R2) instruction decode, jump table, `PQ_MAIN` / `XRule` table, EDID parse, and `XP7208` firmware inspection in this document was derived statically from `M27P6 USA-1.0.8.bin` (`3,843,996` bytes).
-- **No Live M27P6 Hardware Testing Performed:** None of the DDC/CI, `VCP 0x7B`, or `0xCC` commands were executed against a physical M27P6 unit during this analysis. Before applying any volatile RIU toggle (`0xCC 0xA7` on `SC_BK23_16`), always verify `0xCC 0xF1` (`EF CD AB 89`), `0xCC 0x3A` (`"1.1.9"`), and read-only `0xCC 0xA8` (`0x0014230E..16` & `0x0015230E..16`) first.
+1. **Static Firmware Reverse Engineering (`M27P6 USA-1.0.8.bin`):** Every offset, Virtual Address (`0x00200000..0x0052C3CF`), BA22 (Beyond Architecture 2 / MStar Aeon-R2) instruction decode, jump table, `PQ_MAIN` / `XRule` table, EDID parse, and `XP7208` firmware inspection in this document was derived statically from `M27P6 USA-1.0.8.bin` (`3,843,996` bytes).
+2. **Live Hardware Verification (Minimal Scope — Dual-Mode Integer Scaling Path):**
+   - Verified on a physical **KTC M27P6 (`MONITOR\SKG2774`, `Mfg=2025w32`, `60×34 cm`)** via **AMD ADL2 (`atiadlxx.dll`)**:
+     - `0xCC 0xF1` handshake returned `[6E 84 EF CD AB 89 BA]`.
+     - `0xCC 0x3A` returned `"1.1.9\0"` (`[6E 86 31 2E 31 2E 39 00 81]`).
+     - Read-only `0xCC 0xA8` proved **`MT9801` runs Dual-Mode `1920×1080 → 3840×1080` single-pipe on `SC0` (`0x0014230E..17 = [00 00 08 01 00 00 00 00 03 00]`)** while `SC1` (`0x0015`) and `SC2` (`0x0024`) stay idle (`HSP=0x00000000, VSP=0x80000000, BK23_16=0x00`).
+     - Volatile `0xCC 0xA7` override `0x00142316 = 0x00` read back `0x00` and produced macro-photo-verified crisp `2×2` integer scaling across the entire screen ([images/fhd_integer_1080p_scaling.jpg](images/fhd_integer_1080p_scaling.jpg) vs [images/fhd_integer_4k_ref.jpg](images/fhd_integer_4k_ref.jpg)).
+3. **Untested Write Paths:** All other `🟡 CAUTION` and `🔴 DANGER` write paths (`VCP 0x7B`, `0xCC` flash/ISP/PQ/PWM writes outside volatile `SC_BK23_16`, `VCP 0xDD`, Factory Menu edits) remain **statically verified only**.
 
 ---
 
@@ -273,15 +279,15 @@ Static disassembly of the panel timing table (`VA 0x002D341C`), `PQ_MAIN` (`VA 0
    - **Entry 2 (`FHD 320 Hz`, `0x002D348C`):** `Hactive=3840`, `Htotal=4000..5440` (typ `4200`), **`Vactive=1080`**, `Vtotal=1105..1115`, **`Vfreq=240.0–326.0 Hz`**, **`PClk=480..1129..1424 MHz`**.
    - Notice: Even though `Vfreq_max` is `167.0 Hz` (4K) / `326.0 Hz` (FHD) — slightly higher than M27P6S (`160.0` / `322.0 Hz`) — the **V-by-One pixel clock is still hard-capped at `1424 MHz`**, limiting physical refresh to `~160–162 Hz` (4K) / `~320–322 Hz` (FHD).
 2. **Vertical Axis (Y):** True 1:1 bypass (`VSP` off) into `1080` transmitted lines; AUO `M270QAN07.6` T-Con performs hardware **2-line simultaneous driving** (perfect razor-sharp 2× vertical doubling).
-3. **Horizontal Axis (X) — Dual-Pipe `SC0` + `SC1` Bilinear Blur (`1920 → 3840`):**
-   - Scaler registers **`0x00142316`** (`SC0` left half, `x = 0..1919`) and **`0x00152316`** (`SC1` right half, `x = 1920..3839`) are driven identically (`0x00411180` / `0x00411BCC` / `0x0041274A` / `0x00413196` cover `SC0..SC3`).
+3. **Horizontal Axis (X) — Single-Pipe `SC0` Bilinear Blur (`1920 → 3840`, Live-Verified!):**
+   - Although the `MT9801` firmware contains register-writer code for all 4 pipes (`SC0` `0x0014`, `SC1` `0x0015`, `SC2` `0x0024`, `SC3` `0x0025` at `0x00411180..0x00413196`), live hardware readback on a physical M27P6 (`SKG2774`) in Dual-Mode proves **`MT9801` drives the entire `3840 × 1080` width via single-pipe `SC0` (`0x0014230E..17 = [00 00 08 01 00 00 00 00 03 00]`)**, while `SC1` (`0x0015`) and `SC2` (`0x0024`) remain idle (`HSP=0x00000000, VSP=0x80000000, BK23_16=0x00`).
    - `PQ_MAIN` (`0x004C2914`) assigns the exact same IP indices and register masks as M27P6S:
      - **`IP[73]` (`HSP_Y` @ `0x004A06FD`):** `23 16 C1 | 00 01 40 C0 40 C0 C0` (`0x00`=Bypass, `0x01`=Bilinear, `0x40`/`0xC0`=SRAM1/2)
      - **`IP[74]` (`HSP_C` @ `0x004A0715`):** `23 16 3E | 00 02 04 06 08 0A 10 30` (`0x00`=Bypass, `0x02`=Bilinear)
      - **`IP[64]` (`VSP_Y` @ `0x004A052F`) / `IP[65]` (`VSP_C` @ `0x004A0549`):** `SC_BK23_17`
    - **`XRule_3` (`VA 0x004DF74F`):** `49 4A 50 | 01 01 FF | 01 01 FF | ...` — **all 22 scaled rows hardcode `(1, 1)` = `0x03` (2-tap Bilinear)**! Only 1:1 bypass rows (`22..23`) write `(0, 0)` = `0x00`.
-4. **Integer Scaling Fix Compatibility:**
-   - **100% Protocol & Register Match:** Because `M27P6 USA-1.0.8` exposes the exact same `0xCC 0xF1` handshake (`EF CD AB 89`), `0xCC 0xA8`/`0xA7` 4-byte RIU access, and dual-pipe `SC0`/`SC1` `SC_BK23_16` registers (`0x00142316` & `0x00152316`), overriding both bytes from **`0x03 → 0x00`** (volatile RAM, resets on mode switch or power cycle) applies directly to M27P6 once the tool matches EDID ID **`SKG2774`**. See [M27P6_INTEGER_SCALING_FIX_ANALYSIS.md](M27P6_INTEGER_SCALING_FIX_ANALYSIS.md) for full details.
+4. **Integer Scaling Fix Compatibility (Live Hardware & Macro-Photo Verified!):**
+   - Overriding volatile **`SC0` `0x00142316`** from **`0x03 → 0x00`** via `0xCC 0xA7` (plus any other pipe dynamically reporting `HSP=0x01080000`) immediately disables horizontal bilinear filtering across the **entire screen** and produces crisp `2×2` integer scaling (verified live on AMD ADL2 and by macro photography in [images/fhd_integer_1080p_scaling.jpg](images/fhd_integer_1080p_scaling.jpg)). See [M27P6_INTEGER_SCALING_FIX_ANALYSIS.md](M27P6_INTEGER_SCALING_FIX_ANALYSIS.md) for full details.
 
 ### 8.2 Overdrive, Dynamic Overdrive, HDR/TMO, Local Dimming & Interfaces
 - **Overdrive & Dynamic Overdrive (`0x00433BC0`, `UserPref+0x0273`):** Supports 5 states (`Off / Standard / Advanced / Ultra Fast / Dynamic`, VCP `0xE0 = 1..5`). Mode `4` (`VCP 0xE0 = 5`) dynamically tracks live VRR refresh rate using table pointer `0x0033AE58`.
@@ -365,7 +371,7 @@ Static frequency audit of `0x04xx` MMIO writes across HK-R2 `.text`:
 | **EDID Hardware ID** | **`SKG2774`** (`M27P6`, 13 active EDIDs) | `SKG27AE` (`U27LGSUQ`, 5 active EDIDs) |
 | **FHD 320Hz HDR EDID Peak** | **Clean (`Max=154`, ~1405 nits)** | Buggy (`Max=0` in FHD 320Hz EDIDs) |
 | **Dual-Mode 320Hz Blur (`XRule`)** | **Identical bug (`0x03` Bilinear @ `0x004DF74F`)** | Identical bug (`0x03` Bilinear @ `0x00541A0E`) |
-| **Integer Fix (`SC0`+`SC1` `SC_BK23_16`)** | **Live Verified (`0x00142316` & `0x00152316`, `0xCC` v`1.1.9`)** | Live Verified (`0x00142316` & `0x00152316`, `0xCC` v`1.2.3`) |
+| **Integer Fix (`SC_BK23_16`)** | **Live-Verified (`SC0` `0x00142316` single-pipe, `0xCC` v`1.1.9`)** | Live-verified (`SC0` `0x00142316` + `SC1` `0x00152316` dual-pipe, `0xCC` v`1.2.3`) |
 | **Panel Timing Ceiling** | `60–167 Hz` (4K) / `240–326 Hz` (FHD), `PClk max 1424 MHz` | `120–160 Hz` (4K) / `240–322 Hz` (FHD), `PClk max 1424 MHz` |
 | **Hidden `24.5"` Crop (`VCP 0xE5=2`)** | **Not present (`max = 1`)** | Present (`3520×1960` EDID `0x053760`) |
 | **`VCP 0xF4` Local Dimming** | **Direct `0..4` (no `2↔4` swap)** | Swaps `2 ↔ 4` |

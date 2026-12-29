@@ -20,6 +20,6 @@ Open an issue using the **Hardware Verification Report** template (`.github/ISSU
 2. Add:
    - An integer scaling guide (`DUALMODE_INTEGER_SCALING_GUIDE.md` or similar) clearly stating `Static RE` vs `Live Verified`.
    - Optional firmware RE doc (`FIRMWARE_RE_<VER>.md`).
-   - Optional standalone test script with strict EDID lock, handshake verification, read-only `status` mode, and ratio/register interlocks before writing.
+   - Optional standalone scripts following the two-script convention: `<prefix>_hsp_integer.ps1` (clean daily-use toggle) and `<prefix>_hsp_integer_diag.ps1` (verbose read-only diagnostics & register dumps), with strict EDID lock, handshake verification, and ratio/register interlocks before writing.
 3. Add a row to the table in the root `README.md`.
 4. Use **relative links only** (never local `file:///` paths).

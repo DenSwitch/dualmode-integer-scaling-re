@@ -5,16 +5,17 @@
 
 # ============================================================================
 # KTC M27P6 (Non-S, EDID: SKG2774) Dual-Mode 1920x1080 @ 320 Hz Integer Scaling
-# Diagnostic Test Build (NVIDIA NVAPI + AMD ADL2 + Intel IGCL)
+# Multi-GPU Controller (NVIDIA NVAPI + AMD ADL2 + Intel IGCL)
 #
-# Volatile RAM override ONLY (0x00142316 & 0x00152316: 0x03 -> 0x00).
+# Volatile RAM override ONLY (0x00142316 + any other active 2x pipe: 0x03 -> 0x00).
 # ZERO SPI flash writes, ZERO NVRAM writes. Resets on mode change or AC replug.
+# For verbose hardware diagnostics, use m27p6_hsp_integer_diag.ps1 instead.
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File .\m27p6_hsp_integer.ps1 -Mode status
-#   powershell -ExecutionPolicy Bypass -File .\m27p6_hsp_integer.ps1 -Mode test
 #   powershell -ExecutionPolicy Bypass -File .\m27p6_hsp_integer.ps1 -Mode on
 #   powershell -ExecutionPolicy Bypass -File .\m27p6_hsp_integer.ps1 -Mode off
+#   powershell -ExecutionPolicy Bypass -File .\m27p6_hsp_integer.ps1 -Mode test
 # (Intel GPUs require running PowerShell as Administrator.)
 # ============================================================================
 
@@ -700,11 +701,6 @@ public class M27P6HspControl
 
     public static void Run(string mode)
     {
-        Console.WriteLine("======================================================================");
-        Console.WriteLine("KTC M27P6 (SKG2774) Dual-Mode 320 Hz Integer Scaling — Diagnostic v2");
-        Console.WriteLine("Mode: " + mode.ToUpperInvariant() + " | Target EDID: " + M27P6DdcPacket.TARGET_EDID_ID);
-        Console.WriteLine("======================================================================");
-
         var candidates = new IM27P6RawDdc[]
         {
             new M27P6NvApiTransport(),
@@ -713,44 +709,31 @@ public class M27P6HspControl
         };
 
         IM27P6RawDdc active = null;
-        var scanNotes = new List<string>();
         foreach (var c in candidates)
         {
-            if (c.TryBindSkg2774())
-            {
-                active = c;
-                break;
-            }
-            scanNotes.Add("  - " + c.VendorName + ": " + c.DiagLog);
+            if (c.TryBindSkg2774()) { active = c; break; }
             c.Dispose();
         }
 
         if (active == null)
         {
-            Console.WriteLine("[RESULT] FAIL: Target monitor SKG2774 (KTC M27P6) not found.");
-            Console.WriteLine("[DIAG] GPU / EDID scan summary:");
-            foreach (string s in scanNotes) Console.WriteLine(s);
+            Console.WriteLine("SKG2774 (KTC M27P6) not found on NVIDIA NVAPI, AMD ADL2, or Intel IGCL.");
+            Console.WriteLine("Tip: run m27p6_hsp_integer_diag.ps1 for full GPU/EDID scan details.");
             return;
         }
 
         using (active)
         {
-            Console.WriteLine("[DIAG] Backend   : " + active.VendorName);
-            Console.WriteLine("[DIAG] EDID Lock : " + active.MatchedEdidSummary);
+            Console.WriteLine("Backend: " + active.VendorName + " (EDID locked: SKG2774)");
 
             string hsRaw;
-            bool hsOk = VerifyHandshake(active, out hsRaw);
-            Console.WriteLine("[DIAG] 0xCC 0xF1 : " + (hsOk ? "PASS" : "FAIL") + " | raw=[" + hsRaw + "]");
-            if (!hsOk)
+            if (!VerifyHandshake(active, out hsRaw))
             {
-                Console.WriteLine("[RESULT] FAIL: MStar 0xCC 0xF1 handshake failed (on Intel GPUs run PowerShell as Admin).");
+                Console.WriteLine("ERROR: MStar 0xCC 0xF1 handshake failed (check Admin rights on Intel or cable/driver).");
                 return;
             }
 
-            string ver = ReadDebugVersionInfoOnly(active);
-            Console.WriteLine("[DIAG] 0xCC 0x3A : " + ver + " (info-only; USA-1.0.8 = \"1.1.9\")");
-
-            // Probe all 3 safely mapped scaler pipes (SC0=0x0014, SC1=0x0015, SC2=0x0024)
+            // Probe safely mapped scaler pipes (SC0=0x0014 primary; SC1=0x0015 / SC2=0x0024 auto-detected if active)
             var pipes = new PipeInfo[]
             {
                 new PipeInfo { Name = "SC0", BaseRatio = 0x0014230E, FilterAddr = 0x00142316 },
@@ -764,7 +747,7 @@ public class M27P6HspControl
                 byte[] blk;
                 if (!TryReadPipeBlock(active, pipes[i].BaseRatio, out blk))
                 {
-                    Console.WriteLine("[RESULT] FAIL: RIU block read error on " + pipes[i].Name + " (0x" + pipes[i].BaseRatio.ToString("X8") + ").");
+                    Console.WriteLine("ERROR: RIU read failed on " + pipes[i].Name + ".");
                     return;
                 }
                 pipes[i].Raw = blk;
@@ -773,38 +756,32 @@ public class M27P6HspControl
                 pipes[i].FilterH = blk[8];
                 pipes[i].FilterV = blk[9];
                 pipes[i].IsActiveFhd2x = (pipes[i].Hsp == 0x01080000 && pipes[i].Vsp == 0x00000000);
-
-                Console.WriteLine("[DIAG] " + pipes[i].Name + " 0x" + pipes[i].BaseRatio.ToString("X8") + "..17: [" + M27P6DdcPacket.HexBytes(blk, 10) + "] " + (pipes[i].IsActiveFhd2x ? "<-- ACTIVE 2x HSP" : "(idle)"));
-                Console.WriteLine("       HSP=0x" + pipes[i].Hsp.ToString("X8") + " VSP=0x" + pipes[i].Vsp.ToString("X8") + " BK23_16(HSP_Filter)=0x" + pipes[i].FilterH.ToString("X2") + " BK23_17(VSP_Filter)=0x" + pipes[i].FilterV.ToString("X2"));
                 if (pipes[i].IsActiveFhd2x) activePipes.Add(pipes[i]);
             }
 
             bool sc0Active = pipes[0].IsActiveFhd2x;
-            bool allActiveFiltersKnown = (activePipes.Count > 0);
+            bool allFiltersKnown = (activePipes.Count > 0);
             bool allInteger = (activePipes.Count > 0);
             bool allStock = (activePipes.Count > 0);
-            var activeNames = new List<string>();
+            var summary = new List<string>();
             foreach (var p in activePipes)
             {
-                activeNames.Add(p.Name + "(0x" + p.FilterAddr.ToString("X8") + "=0x" + p.FilterH.ToString("X2") + ")");
-                if (p.FilterH != 0x03 && p.FilterH != 0x00) allActiveFiltersKnown = false;
+                summary.Add(p.Name + "=0x" + p.FilterH.ToString("X2"));
+                if (p.FilterH != 0x03 && p.FilterH != 0x00) allFiltersKnown = false;
                 if (p.FilterH != 0x00) allInteger = false;
                 if (p.FilterH != 0x03) allStock = false;
             }
 
-            Console.WriteLine("[DIAG] Active 2x Pipes (" + activePipes.Count + "): " + (activeNames.Count > 0 ? string.Join(", ", activeNames.ToArray()) : "(none)"));
-            Console.WriteLine("[DIAG] Interlock : SC0_2xMatch=" + sc0Active + " | AllActiveFiltersKnown(0x03|0x00)=" + allActiveFiltersKnown);
-
             if (mode == "status")
             {
                 if (!sc0Active)
-                    Console.WriteLine("[RESULT] STATUS: Not in 1920x1080 Dual-Mode (SC0 HSP != 0x01080000 or VSP != 0x00000000).");
+                    Console.WriteLine("State: Not in 1920x1080 Dual-Mode (SC0 HSP=0x" + pipes[0].Hsp.ToString("X8") + " VSP=0x" + pipes[0].Vsp.ToString("X8") + ")");
                 else if (allInteger)
-                    Console.WriteLine("[RESULT] STATUS: Native 2x2 Integer Scaling ACTIVE on all " + activePipes.Count + " active pipe(s).");
+                    Console.WriteLine("State: Native 2x2 Integer Scaling ACTIVE (" + string.Join(" ", summary.ToArray()) + ")");
                 else if (allStock)
-                    Console.WriteLine("[RESULT] STATUS: Stock Bilinear (0x03) on " + activePipes.Count + " active pipe(s) — READY for '-Mode test' / '-Mode on'!");
+                    Console.WriteLine("State: Stock Bilinear (" + string.Join(" ", summary.ToArray()) + ")");
                 else
-                    Console.WriteLine("[RESULT] STATUS: Mixed/unexpected SC_BK23_16 on active pipe(s).");
+                    Console.WriteLine("State: Unexpected/Mixed (" + string.Join(" ", summary.ToArray()) + ")");
                 return;
             }
 
@@ -812,68 +789,47 @@ public class M27P6HspControl
             {
                 if (!sc0Active)
                 {
-                    Console.WriteLine("[RESULT] REFUSED (SAFE): Switch monitor to 1920x1080 Dual-Mode first (expected SC0 HSP=0x01080000, VSP=0x00000000).");
+                    Console.WriteLine("Refused: switch monitor to 1920x1080 Dual-Mode first.");
                     return;
                 }
-                if (!allActiveFiltersKnown)
+                if (!allFiltersKnown)
                 {
-                    Console.WriteLine("[RESULT] REFUSED (SAFE): Unexpected initial SC_BK23_16 value on active pipe(s). Please share this log!");
+                    Console.WriteLine("Refused: unexpected initial SC_BK23_16 (" + string.Join(" ", summary.ToArray()) + "). Run m27p6_hsp_integer_diag.ps1.");
                     return;
                 }
             }
 
             if (mode == "on")
             {
-                bool ok = true;
                 var rbList = new List<string>();
                 foreach (var p in activePipes)
-                {
-                    int rb = SetAndVerify(active, p.FilterAddr, 0x00);
-                    rbList.Add(p.Name + "=" + FmtByte(rb));
-                    if (rb != 0x00) ok = false;
-                }
-                Console.WriteLine("[RESULT] " + (ok ? "SUCCESS" : "VERIFY_FAIL") + ": Wrote 0x00 (Nearest/Bypass). Readback: " + string.Join(" ", rbList.ToArray()));
+                    rbList.Add(p.Name + "=" + FmtByte(SetAndVerify(active, p.FilterAddr, 0x00)));
+                Console.WriteLine("Set 0x00 (Nearest/Integer). Readback: " + string.Join(" ", rbList.ToArray()));
             }
             else if (mode == "off")
             {
-                // Always restore SC0 plus any other active pipe
                 var toRestore = new List<PipeInfo>();
                 toRestore.Add(pipes[0]);
                 for (int i = 1; i < pipes.Length; i++)
                     if (pipes[i].IsActiveFhd2x) toRestore.Add(pipes[i]);
 
-                bool ok = true;
                 var rbList = new List<string>();
                 foreach (var p in toRestore)
-                {
-                    int rb = SetAndVerify(active, p.FilterAddr, 0x03);
-                    rbList.Add(p.Name + "=" + FmtByte(rb));
-                    if (rb != 0x03) ok = false;
-                }
-                Console.WriteLine("[RESULT] " + (ok ? "SUCCESS" : "VERIFY_FAIL") + ": Restored 0x03 (Bilinear). Readback: " + string.Join(" ", rbList.ToArray()));
+                    rbList.Add(p.Name + "=" + FmtByte(SetAndVerify(active, p.FilterAddr, 0x03)));
+                Console.WriteLine("Restored 0x03 (Bilinear). Readback: " + string.Join(" ", rbList.ToArray()));
             }
             else if (mode == "test")
             {
-                Console.WriteLine("[TEST] Writing 0x00 to " + activePipes.Count + " active pipe(s) for 7 seconds (check BOTH left & right halves of screen!)...");
-                bool ok = true;
+                Console.WriteLine("Testing 0x00 (Nearest/Integer) for 7 seconds...");
                 var durList = new List<string>();
                 foreach (var p in activePipes)
-                {
-                    int rb = SetAndVerify(active, p.FilterAddr, 0x00);
-                    durList.Add(p.Name + "=" + FmtByte(rb));
-                    if (rb != 0x00) ok = false;
-                }
-                Console.WriteLine("[DIAG] Readback DURING : " + string.Join(" ", durList.ToArray()));
+                    durList.Add(p.Name + "=" + FmtByte(SetAndVerify(active, p.FilterAddr, 0x00)));
+                Console.WriteLine("During: " + string.Join(" ", durList.ToArray()));
                 Thread.Sleep(7000);
                 var aftList = new List<string>();
                 foreach (var p in activePipes)
-                {
-                    int rb = SetAndVerify(active, p.FilterAddr, 0x03);
-                    aftList.Add(p.Name + "=" + FmtByte(rb));
-                    if (rb != 0x03) ok = false;
-                }
-                Console.WriteLine("[DIAG] Readback AFTER  : " + string.Join(" ", aftList.ToArray()));
-                Console.WriteLine("[RESULT] " + (ok ? "TEST PASS" : "TEST INCOMPLETE") + " — please share full console output + confirm whether BOTH left & right halves sharpened!");
+                    aftList.Add(p.Name + "=" + FmtByte(SetAndVerify(active, p.FilterAddr, 0x03)));
+                Console.WriteLine("Restored 0x03. After: " + string.Join(" ", aftList.ToArray()));
             }
         }
     }
