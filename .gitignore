@@ -1,0 +1,28 @@
+# Proprietary firmware binaries & dumps (never commit)
+*.bin
+*.rom
+*.fw
+*.hex
+*.dump
+*.img
+
+# Local logs, settings, caches
+*.log
+*.log.old
+settings.json
+*.tmp
+*.bak
+
+# Build artifacts & IDE files
+bin/
+obj/
+.vs/
+.idea/
+*.user
+*.suo
+*.pdb
+
+# OS files
+Thumbs.db
+.DS_Store
+desktop.ini
