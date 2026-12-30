@@ -1,7 +1,13 @@
 # Titan Army P275MV Plus — Dual-Mode `1920×1080 @ 320 Hz` Integer Scaling Fix Guide
 
 > [!IMPORTANT]
-> **Static Verification Status:** This guide is based on **100% static reverse engineering** of the Titan Army P275MV Plus firmware (`FW/ M001`, `20250920`, `XGN3.0.4`, `MT9802` / `MST9U6` scaler, AUO `M270QAN07.6` panel). It has **not yet been executed on a physical Titan Army P275MV Plus unit**. Always run **Step 0 (Read-Only Probe)** first to verify the `0xCC` handshake and register readbacks before performing any write.
+> **Live Hardware Telemetry Confirmed (`LHC907D` / `"P275MV PLUS"`, NVIDIA NVAPI):**
+> - **`0xCC 0xF1` Handshake:** **PASS** (`6E 84 EF CD AB 89 BA`)
+> - **`0xCC 0x3A` / `0xCC 0x36`:** `"1.2.3"` / `"MST9U6_PanelCMIM236HGJ_L21"`
+> - **Single-Pipe `SC0` Confirmed Live:**
+>   - **`SC0` (`0x0014230E..17`):** `[00 00 08 01 00 00 00 00 03 00]` → `HSP=0x01080000`, `VSP=0x00000000`, `BK23_16=0x03` (Active `2×`), `BK23_17=0x00`
+>   - **`SC1` (`0x0015`), `SC2` (`0x0024`), `SC3` (`0x0025`):** `[00 00 00 00 00 00 00 80 00 00]` (Idle)
+> - **Volatile Write & Visual Confirmation:** `SC0` `0x00142316`: `0x03 → 0x00 → 0x03` **PASS**; tester confirmed visibly sharper output on live hardware.
 
 ---
 
@@ -38,7 +44,7 @@ Switching **`SC_BK23_16`** from `0x03` (Bilinear) to **`0x00` (Bypass / Nearest-
 ### 2.1 Safety & Volatility Guarantees
 - **100% Volatile:** `0x00142316` and `0x00152316` are live hardware scaler pipeline registers in `MT9802` RIU space — **never written to SPI flash or EEPROM**.
 - **Instant Revert:** Writing `0x03` back, switching Dual-Mode / resolution / input, or power-cycling the monitor restores factory Bilinear `0x03` automatically.
-- **EDID Lock Requirement:** Always lock any tool/script to the Titan Army P275MV Plus EDID ID (**`LHCFFFF`**, descriptor `'P27H2V'`) before sending raw I²C `0x6E` frames so commands can never be sent to a second monitor.
+- **EDID Lock Requirement:** Always lock any tool/script to the retail Titan Army P275MV Plus EDID ID (**`LHC907D`**, Name `"P275MV PLUS"`) before sending raw I²C `0x6E` frames so commands can never bind to a second monitor. *(Do not default-match `LHCFFFF`, which is INNOCN/JRY's generic placeholder PID shared across multiple models.)*
 - **Never Call Other `0xCC` Subcommands:** Only ever use `0xCC 0xF1`, `0xCC 0xA8`, and `0xCC 0xA7` on the two exact addresses below.
 
 ### 2.2 Exact Wire Protocol (Raw DDC/CI over GPU I²C, Slave `0x6E` / 7-bit `0x37`)
@@ -58,22 +64,23 @@ Standard DDC/CI framing on I²C address `0x6E` (write) / `0x6F` (read), source b
 > [!TIP]
 > **Wait 30–50 ms** between every I²C write and read transaction, and **read back** both `0x00142316` and `0x00152316` after writing to confirm both halves latched.
 
-### 2.3 Ready-to-Run Test Script (`titan_p275mv_plus_hsp_integer.ps1`)
-Use the standalone Windows PowerShell script [`titan_p275mv_plus_hsp_integer.ps1`](titan_p275mv_plus_hsp_integer.ps1) (auto-detects NVIDIA NVAPI, AMD ADL2, and Intel IGCL; locked to `LHCFFFF` by default):
+### 2.3 Ready-to-Run Scripts (`titan_p275mv_plus_hsp_integer.ps1` & `_diag.ps1`)
+Both standalone Windows PowerShell scripts support NVIDIA NVAPI, AMD ADL2, and Intel IGCL (Intel requires an Administrator terminal) and lock strictly to **`LHC907D`** (`"P275MV PLUS"`):
 
-```powershell
-# 1. Step 0 — Strictly Read-Only Probe (run this FIRST!)
-powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer.ps1 -Mode status
+1. **Daily-Use Script (concise output):** [`titan_p275mv_plus_hsp_integer.ps1`](./titan_p275mv_plus_hsp_integer.ps1)
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer.ps1 -Mode status
+   powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer.ps1 -Mode on
+   powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer.ps1 -Mode off
+   powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer.ps1 -Mode test
+   ```
+2. **Diagnostic Script (full EDID scan, raw `0xCC` hex, all 4 pipes + `BK23_4E..58` / `BK81` read-only dump):** [`titan_p275mv_plus_hsp_integer_diag.ps1`](./titan_p275mv_plus_hsp_integer_diag.ps1)
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer_diag.ps1 -Mode status
+   powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer_diag.ps1 -Mode test
+   ```
 
-# 2. Safe 7-second volatile preview (auto-restores 0x03 after 7 s)
-powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer.ps1 -Mode test
-
-# 3. Enable / Restore manually
-powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer.ps1 -Mode on
-powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer.ps1 -Mode off
-```
-
-If a retail batch reports a different EDID ID (printed automatically if `LHCFFFF` is not matched), pass `-EdidId <ID>` (e.g. `-Mode status -EdidId "LHC2751"`).
+If another regional revision reports a different EDID ID, pass `-EdidId <ID>` (e.g. `-Mode status -EdidId "LHC907D"`).
 
 ### 2.4 Mandatory Step 0 — Read-Only Verification Checklist (Before Any Write!)
 On a physical Titan Army P275MV Plus connected over DisplayPort or HDMI:

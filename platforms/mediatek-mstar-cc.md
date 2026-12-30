@@ -26,14 +26,14 @@ On `MT9801` / `MT9802` Dual-Mode `3840×1080 @ 320 Hz`:
   - **`SC0` (Left half, `x = 0..1919`):** ratio `0x0014230E..11` (`= 0x01080000`), VSP `0x00142312..15` (`= 0x00000000`), filter **`0x00142316`** (`0x03` = Bilinear → **`0x00`** = Bypass/Nearest).
   - **`SC1` (Right half, `x = 1920..3839`):** ratio `0x0015230E..11` (`= 0x01080000`), filter **`0x00152316`** (`0x03` = Bilinear → **`0x00`** = Bypass/Nearest).
   - **Both pipes must be updated**; writing only `SC0` leaves the right half blurry.
-- **`MT9801` (KTC M27P6, live-verified) — single-pipe `SC0`:**
-  - Drives the **entire `3840×1080` width via `SC0` (`0x0014230E..17`)** (`HSP = 0x01080000`, `VSP = 0x00000000`, `BK23_16 = 0x03 → 0x00`), while `SC1` (`0x0015`) and `SC2` (`0x0024`) remain idle (`HSP = 0x00000000`, `VSP = 0x80000000`, `BK23_16 = 0x00`).
-- **Best practice for scripts:** Auto-detect every active pipe (`SC0` `0x0014`, `SC1` `0x0015`, `SC2` `0x0024`) reporting `HSP = 0x01080000` & `VSP = 0x00000000`.
+- **`MT9801` (KTC M27P6) & `MT9802` (Titan Army P275MV Plus), live-verified — single-pipe `SC0`:**
+  - Drives the **entire `3840×1080` width via `SC0` (`0x0014230E..17`)** (`HSP = 0x01080000`, `VSP = 0x00000000`, `BK23_16 = 0x03 → 0x00`), while `SC1` (`0x0015`), `SC2` (`0x0024`), and `SC3` (`0x0025`) remain idle (`HSP = 0x00000000`, `VSP = 0x80000000`, `BK23_16 = 0x00`).
+- **Best practice for scripts:** Because pipe layout varies per firmware/model even on the same SoC (`MT9802`), always auto-detect every active pipe (`SC0` `0x0014`, `SC1` `0x0015`, `SC2` `0x0024`, `SC3` `0x0025`) reporting `HSP = 0x01080000` & `VSP = 0x00000000`.
 
 On `MT9811` (`LG 27GM950B`, 4-pipe `5120×1440 @ 330 Hz`):
 - `0xCC` (`0xF1`/`0xA8`/`0xA7`) is statically proven unlocked, and `0x0044CA0B` iterates across active scaler pipes, but the exact `MT9811` `HSP` filter-bypass register bit requires a live read-only `0xA8` probe first.
 
-## Windows GPU Backend Notes (Verified Live on KTC M27P6S; Fix Also Confirmed on KTC M27P6)
+## Windows GPU Backend Notes (Verified Live on KTC M27P6S, KTC M27P6 & Titan Army P275MV Plus)
 - **NVIDIA (`nvapi64.dll`):** `NvAPI_I2CWrite` / `NvAPI_I2CRead` — no Admin required.
 - **AMD (`atiadlxx.dll`, ADL2):** `ADL2_Display_DDCBlockAccess_Get` using split **Write → `80 ms` delay → Read (`[0x6F]`)** — no Admin required; works on both Ryzen iGPU and Radeon dGPU.
 - **Intel (`ControlLib.dll`, IGCL):** `ctlI2CAccess` — **requires Administrator** for writes (returns `0x40000006` otherwise).

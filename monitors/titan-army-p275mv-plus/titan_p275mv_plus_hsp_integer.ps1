@@ -1,40 +1,55 @@
-param(
+﻿param(
     [ValidateSet("status", "test", "on", "off")]
     [string]$Mode = "status",
-    [string]$EdidId = "LHCFFFF"
+    [string]$EdidId = ""
 )
 
-# Titan Army P275MV Plus (MT9802 / MST9U6, FW M001)
-# Dual-Mode 1920x1080 @ 320 Hz Volatile Dual-Pipe Integer Scaling Controller
+# ============================================================================
+# Titan Army P275MV Plus (MT9802 / MST9U6, EDID: LHC907D)
+# Dual-Mode 1920x1080 @ 320 Hz Integer Scaling — Daily-Use Build
+# (NVIDIA NVAPI + AMD ADL2 + Intel IGCL)
+#
+# Volatile RAM override ONLY (SC_BK23_16 on active 2x pipes: 0x03 -> 0x00).
+# ZERO SPI flash writes, ZERO NVRAM writes. Resets on mode change or AC replug.
 #
 # Usage:
-#   powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer.ps1 -Mode status   (Read-Only Probe)
-#   powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer.ps1 -Mode test     (7-second volatile preview)
-#   powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer.ps1 -Mode on       (Enable 2x2 Integer Scaling)
-#   powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer.ps1 -Mode off      (Restore stock Bilinear 0x03)
-#   (Optional if retail EEPROM uses a custom EDID ID: -EdidId "XXXXXXX")
-#
-# Notes:
-# - 100% volatile RIU writes (SC0 0x00142316 & SC1 0x00152316). Never writes to SPI flash or EEPROM.
-# - NVIDIA NVAPI & AMD ADL2 work without Admin rights. Intel IGCL requires an Administrator terminal.
+#   powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer.ps1 -Mode status
+#   powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer.ps1 -Mode on
+#   powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer.ps1 -Mode off
+#   powershell -ExecutionPolicy Bypass -File .\titan_p275mv_plus_hsp_integer.ps1 -Mode test
+#   (Optional custom EDID override: -EdidId "LHC907D")
+# (Intel GPUs require running PowerShell as Administrator.)
+# ============================================================================
 
 $code = @"
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 
-public interface ITitanRawDdcTransport : IDisposable
+public interface ITitanRawDdc : IDisposable
 {
     string VendorName { get; }
-    List<string> DetectedDisplays { get; }
-    bool TryBindTarget(string targetEdidId);
+    string DiagLog { get; }
+    string MatchedEdidSummary { get; }
+    bool TryBindTarget(string[] targetIds);
     int DdcWriteRaw(byte[] payload);
     bool DdcReadRaw(byte[] rx);
 }
 
 public static class TitanDdcPacket
 {
+    public static readonly string[] DEFAULT_EDID_IDS = new string[] { "LHC907D" };
+
+    public static bool MatchesAny(string id, string[] targetIds)
+    {
+        if (string.IsNullOrEmpty(id) || targetIds == null) return false;
+        foreach (string t in targetIds)
+            if (string.Equals(id, t, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
     public static byte[] BuildWritePayload(byte[] payload)
     {
         byte lenByte = (byte)(0x80 | payload.Length);
@@ -58,28 +73,52 @@ public static class TitanDdcPacket
                   + pid.ToString("X4");
     }
 
-    public static string ParseEdidName(byte[] edid)
+    public static string ParseEdidSummary(byte[] edid)
     {
-        if (edid == null || edid.Length < 126) return "";
-        int[] offs = new int[] { 0x36, 0x48, 0x5A, 0x6C };
-        foreach (int o in offs)
+        if (edid == null || edid.Length < 128) return "(invalid EDID)";
+        string id = ParseEdidId(edid);
+        int week = edid[16];
+        int year = 1990 + edid[17];
+        string name = "";
+        int[] dtds = new int[] { 0x36, 0x48, 0x5A, 0x6C };
+        foreach (int d in dtds)
         {
-            if (edid[o] == 0 && edid[o + 1] == 0 && edid[o + 2] == 0 && edid[o + 3] == 0xFC)
+            if (edid[d] == 0 && edid[d + 1] == 0 && edid[d + 2] == 0 && edid[d + 3] == 0xFC)
             {
-                string s = System.Text.Encoding.ASCII.GetString(edid, o + 5, 13);
-                return s.Trim('\0', '\r', '\n', ' ');
+                var sb = new StringBuilder();
+                for (int k = 5; k < 18; k++)
+                {
+                    byte c = edid[d + k];
+                    if (c == 0x0A || c == 0x00) break;
+                    if (c >= 32 && c <= 126) sb.Append((char)c);
+                }
+                name = sb.ToString().Trim();
+                break;
             }
         }
-        return "";
+        return id + " Name=\"" + name + "\" Mfg=" + year + "w" + week.ToString("D2") + " Size=" + edid[21] + "x" + edid[22] + "cm";
+    }
+
+    public static string HexBytes(byte[] buf, int count)
+    {
+        if (buf == null) return "(null)";
+        int n = Math.Min(count, buf.Length);
+        var sb = new StringBuilder(n * 3);
+        for (int i = 0; i < n; i++)
+        {
+            if (i > 0) sb.Append(' ');
+            sb.Append(buf[i].ToString("X2"));
+        }
+        return sb.ToString();
     }
 }
 
 // ==================== 1. NVIDIA NVAPI ====================
-public class TitanNvApiTransport : ITitanRawDdcTransport
+public class TitanNvApiTransport : ITitanRawDdc
 {
-    public string VendorName { get { return "NVIDIA NVAPI"; } }
-    public List<string> DetectedDisplays { get { return _detected; } }
-    private readonly List<string> _detected = new List<string>();
+    public string VendorName { get { return "NVIDIA NVAPI (nvapi64.dll)"; } }
+    public string DiagLog { get; private set; }
+    public string MatchedEdidSummary { get; private set; }
 
     [DllImport("nvapi64.dll", EntryPoint = "nvapi_QueryInterface", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr NvAPI_QueryInterface(uint id);
@@ -126,12 +165,12 @@ public class TitanNvApiTransport : ITitanRawDdcTransport
     private static T GetFunc<T>(uint id) where T : class
     {
         IntPtr p = NvAPI_QueryInterface(id);
-        if (p == IntPtr.Zero) return null;
-        return Marshal.GetDelegateForFunctionPointer(p, typeof(T)) as T;
+        return p == IntPtr.Zero ? null : Marshal.GetDelegateForFunctionPointer(p, typeof(T)) as T;
     }
 
-    public bool TryBindTarget(string targetEdidId)
+    public bool TryBindTarget(string[] targetIds)
     {
+        var seen = new List<string>();
         try
         {
             var init = GetFunc<NvAPI_Initialize_t>(0x0150E828);
@@ -140,10 +179,10 @@ public class TitanNvApiTransport : ITitanRawDdcTransport
             var getEdid = GetFunc<NvAPI_GPU_GetEDID_t>(0x37D32E69);
             _w = GetFunc<NvAPI_I2CWrite_t>(0xE812EB07);
             _r = GetFunc<NvAPI_I2CRead_t>(0x2FDE12C5);
-            if (init == null || init() != 0) return false;
+            if (init == null || init() != 0) { DiagLog = "init failed"; return false; }
 
             IntPtr[] gpus = new IntPtr[64]; uint count = 0;
-            if (enumGpus(gpus, out count) != 0) return false;
+            if (enumGpus(gpus, out count) != 0) { DiagLog = "enumGPUs failed"; return false; }
 
             for (int g = 0; g < count; g++)
             {
@@ -156,19 +195,21 @@ public class TitanNvApiTransport : ITitanRawDdcTransport
                     var edid = new NV_EDID_V3 { version = (uint)(Marshal.SizeOf(typeof(NV_EDID_V3)) | (3 << 16)), EDID_Data = new byte[256] };
                     if (getEdid(gpus[g], m, ref edid) == 0 && edid.sizeofEDID >= 128)
                     {
-                        string id = TitanDdcPacket.ParseEdidId(edid.EDID_Data);
-                        string name = TitanDdcPacket.ParseEdidName(edid.EDID_Data);
-                        _detected.Add("NVAPI: " + id + " ('" + name + "')");
-                        if (string.Equals(id, targetEdidId, StringComparison.OrdinalIgnoreCase))
+                        string sum = TitanDdcPacket.ParseEdidSummary(edid.EDID_Data);
+                        seen.Add("gpu" + g + "/out" + bit + ":" + sum);
+                        if (TitanDdcPacket.MatchesAny(TitanDdcPacket.ParseEdidId(edid.EDID_Data), targetIds))
                         {
                             _gpu = gpus[g]; _mask = m;
+                            MatchedEdidSummary = sum;
+                            DiagLog = string.Join("; ", seen.ToArray());
                             return true;
                         }
                     }
                 }
             }
+            DiagLog = seen.Count > 0 ? "found [" + string.Join("; ", seen.ToArray()) + "]" : "no active displays";
         }
-        catch { }
+        catch (Exception ex) { DiagLog = ex.GetType().Name + ": " + ex.Message; }
         return false;
     }
 
@@ -215,11 +256,11 @@ public class TitanNvApiTransport : ITitanRawDdcTransport
 }
 
 // ==================== 2. AMD ADL2 (atiadlxx.dll) ====================
-public class TitanAdl2Transport : ITitanRawDdcTransport
+public class TitanAdl2Transport : ITitanRawDdc
 {
     public string VendorName { get { return "AMD ADL2 (atiadlxx.dll)"; } }
-    public List<string> DetectedDisplays { get { return _detected; } }
-    private readonly List<string> _detected = new List<string>();
+    public string DiagLog { get; private set; }
+    public string MatchedEdidSummary { get; private set; }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr ADL_Main_Memory_Alloc_t(int size);
@@ -285,14 +326,16 @@ public class TitanAdl2Transport : ITitanRawDdcTransport
         return p;
     }
 
-    public bool TryBindTarget(string targetEdidId)
+    public bool TryBindTarget(string[] targetIds)
     {
+        var seen = new List<string>();
+        var seenSums = new HashSet<string>();
         try
         {
             _allocCb = new ADL_Main_Memory_Alloc_t(AllocMem);
-            if (ADL2_Main_Control_Create(_allocCb, 1, out _ctx) != 0 || _ctx == IntPtr.Zero) return false;
+            if (ADL2_Main_Control_Create(_allocCb, 1, out _ctx) != 0 || _ctx == IntPtr.Zero) { DiagLog = "init failed"; return false; }
             int numAdapters = 0;
-            if (ADL2_Adapter_NumberOfAdapters_Get(_ctx, out numAdapters) != 0 || numAdapters <= 0) return false;
+            if (ADL2_Adapter_NumberOfAdapters_Get(_ctx, out numAdapters) != 0 || numAdapters <= 0) { DiagLog = "no adapters"; return false; }
 
             for (int a = 0; a < numAdapters; a++)
             {
@@ -312,20 +355,21 @@ public class TitanAdl2Transport : ITitanRawDdcTransport
                     int dispIdx = info.displayID.iDisplayLogicalIndex;
                     if (ADL2_Display_EdidData_Get(_ctx, a, dispIdx, ref edid) == 0 && edid.iEDIDSize >= 128)
                     {
-                        string id = TitanDdcPacket.ParseEdidId(edid.cEDIDData);
-                        string name = TitanDdcPacket.ParseEdidName(edid.cEDIDData);
-                        _detected.Add("ADL2: " + id + " ('" + name + "')");
-                        if (string.Equals(id, targetEdidId, StringComparison.OrdinalIgnoreCase))
+                        string sum = TitanDdcPacket.ParseEdidSummary(edid.cEDIDData);
+                        if (seenSums.Add(sum)) seen.Add("adp" + a + "/disp" + dispIdx + ":" + sum);
+                        if (TitanDdcPacket.MatchesAny(TitanDdcPacket.ParseEdidId(edid.cEDIDData), targetIds))
                         {
-                            _adapterIdx = a;
-                            _displayIdx = dispIdx;
+                            _adapterIdx = a; _displayIdx = dispIdx;
+                            MatchedEdidSummary = sum;
+                            DiagLog = string.Join("; ", seen.ToArray());
                             return true;
                         }
                     }
                 }
             }
+            DiagLog = seen.Count > 0 ? "found [" + string.Join("; ", seen.ToArray()) + "]" : "no connected displays";
         }
-        catch { }
+        catch (Exception ex) { DiagLog = ex.GetType().Name + ": " + ex.Message; }
         return false;
     }
 
@@ -333,8 +377,7 @@ public class TitanAdl2Transport : ITitanRawDdcTransport
     {
         byte[] body = TitanDdcPacket.BuildWritePayload(payload);
         byte[] pkt = new byte[body.Length + 2];
-        pkt[0] = 0x6E;
-        pkt[1] = 0x51;
+        pkt[0] = 0x6E; pkt[1] = 0x51;
         Array.Copy(body, 0, pkt, 2, body.Length);
         int recvLen = 0;
         return ADL2_Display_DDCBlockAccess_Get(_ctx, _adapterIdx, _displayIdx, 0, 0, pkt.Length, pkt, ref recvLen, null);
@@ -355,12 +398,12 @@ public class TitanAdl2Transport : ITitanRawDdcTransport
     }
 }
 
-// ==================== 3. INTEL IGCL (ControlLib.dll - Requires Admin) ====================
-public class TitanIgclTransport : ITitanRawDdcTransport
+// ==================== 3. INTEL IGCL (ControlLib.dll) ====================
+public class TitanIgclTransport : ITitanRawDdc
 {
     public string VendorName { get { return "Intel IGCL (ControlLib.dll)"; } }
-    public List<string> DetectedDisplays { get { return _detected; } }
-    private readonly List<string> _detected = new List<string>();
+    public string DiagLog { get; private set; }
+    public string MatchedEdidSummary { get; private set; }
 
     [DllImport("ControlLib.dll", CallingConvention = CallingConvention.Cdecl)]
     private static extern uint ctlInit(ref ctl_init_args_t pInitDesc, out IntPtr phAPIHandle);
@@ -404,7 +447,7 @@ public class TitanIgclTransport : ITitanRawDdcTransport
         public byte Version;
         public uint DataSize;
         public uint Address;
-        public uint OpType;   // 1 = READ, 2 = WRITE (Write requires Admin)
+        public uint OpType;
         public uint Offset;
         public uint Flags;
         public ulong RAD;
@@ -415,7 +458,6 @@ public class TitanIgclTransport : ITitanRawDdcTransport
     private IntPtr _disp = IntPtr.Zero;
     private uint _i2cAddrW = 0x6E;
     private uint _i2cAddrR = 0x6F;
-    public string LastError = "";
 
     private bool TryReadEdidViaI2c(IntPtr disp, uint addr, out byte[] edid)
     {
@@ -434,8 +476,9 @@ public class TitanIgclTransport : ITitanRawDdcTransport
         return false;
     }
 
-    public bool TryBindTarget(string targetEdidId)
+    public bool TryBindTarget(string[] targetIds)
     {
+        var seen = new List<string>();
         try
         {
             var initArgs = new ctl_init_args_t
@@ -444,11 +487,11 @@ public class TitanIgclTransport : ITitanRawDdcTransport
                 Version = 0, AppVersion = 0x00010000, flags = 0, ApplicationUID = new byte[16]
             };
             uint res = ctlInit(ref initArgs, out _api);
-            if (res != 0 || _api == IntPtr.Zero) { LastError = "ctlInit=0x" + res.ToString("X8"); return false; }
+            if (res != 0 || _api == IntPtr.Zero) { DiagLog = "ctlInit=0x" + res.ToString("X8"); return false; }
 
             uint devCount = 0;
             res = ctlEnumerateDevices(_api, ref devCount, null);
-            if (res != 0 || devCount == 0) { LastError = "enumDev=0x" + res.ToString("X8") + " cnt=" + devCount; return false; }
+            if (res != 0 || devCount == 0) { DiagLog = "enumDev=0x" + res.ToString("X8") + " cnt=" + devCount; return false; }
             IntPtr[] devs = new IntPtr[devCount];
             ctlEnumerateDevices(_api, ref devCount, devs);
 
@@ -469,8 +512,7 @@ public class TitanIgclTransport : ITitanRawDdcTransport
                             Size = (uint)Marshal.SizeOf(typeof(ctl_edid_management_args_t)),
                             Version = 0, OpType = 1, EdidType = et, EdidSize = 0, pEdidBuf = IntPtr.Zero
                         };
-                        uint er = ctlEdidManagement(outs[d], ref edidArgs);
-                        if (er == 0 && edidArgs.EdidSize >= 128)
+                        if (ctlEdidManagement(outs[d], ref edidArgs) == 0 && edidArgs.EdidSize >= 128)
                         {
                             byte[] buf = new byte[edidArgs.EdidSize];
                             GCHandle hBuf = GCHandle.Alloc(buf, GCHandleType.Pinned);
@@ -490,15 +532,21 @@ public class TitanIgclTransport : ITitanRawDdcTransport
                     }
                     if (edidBuf != null)
                     {
-                        string id = TitanDdcPacket.ParseEdidId(edidBuf);
-                        string name = TitanDdcPacket.ParseEdidName(edidBuf);
-                        _detected.Add("IGCL: " + id + " ('" + name + "')");
-                        if (string.Equals(id, targetEdidId, StringComparison.OrdinalIgnoreCase)) { _disp = outs[d]; return true; }
+                        string sum = TitanDdcPacket.ParseEdidSummary(edidBuf);
+                        seen.Add("dev" + i + "/out" + d + ":" + sum);
+                        if (TitanDdcPacket.MatchesAny(TitanDdcPacket.ParseEdidId(edidBuf), targetIds))
+                        {
+                            _disp = outs[d];
+                            MatchedEdidSummary = sum;
+                            DiagLog = string.Join("; ", seen.ToArray());
+                            return true;
+                        }
                     }
                 }
             }
+            DiagLog = seen.Count > 0 ? "found [" + string.Join("; ", seen.ToArray()) + "]" : "no displays on " + devCount + " dev(s)";
         }
-        catch (Exception ex) { LastError = ex.GetType().Name + ": " + ex.Message; }
+        catch (Exception ex) { DiagLog = ex.GetType().Name + ": " + ex.Message; }
         return false;
     }
 
@@ -514,7 +562,7 @@ public class TitanIgclTransport : ITitanRawDdcTransport
             Address = _i2cAddrW, OpType = 2, Offset = 0x51, Flags = 2, RAD = 0, Data = data
         };
         uint res = ctlI2CAccess(_disp, ref args);
-        if (res != 0) Console.WriteLine("  [Intel IGCL] Write res=0x" + res.ToString("X8") + (res == 0x40000006 ? " (Run as Admin!)" : ""));
+        if (res != 0) Console.WriteLine("  [DIAG][Intel IGCL] Write res=0x" + res.ToString("X8") + (res == 0x40000006 ? " (INSUFFICIENT_PERMISSIONS: Run PowerShell as Admin!)" : ""));
         return (int)res;
     }
 
@@ -527,7 +575,7 @@ public class TitanIgclTransport : ITitanRawDdcTransport
             Address = _i2cAddrR, OpType = 1, Offset = 0x00, Flags = 0, RAD = 0, Data = new byte[128]
         };
         uint res = ctlI2CAccess(_disp, ref args);
-        if (res != 0) { Console.WriteLine("  [Intel IGCL] Read res=0x" + res.ToString("X8")); return false; }
+        if (res != 0) { Console.WriteLine("  [DIAG][Intel IGCL] Read res=0x" + res.ToString("X8")); return false; }
         Array.Copy(args.Data, rx, Math.Min(rx.Length, 128));
         return true;
     }
@@ -538,79 +586,82 @@ public class TitanIgclTransport : ITitanRawDdcTransport
     }
 }
 
-// ==================== MAIN CONTROLLER ====================
+// ==================== MAIN DIAGNOSTIC CONTROLLER ====================
 public class TitanP275mvPlusHspControl
 {
-    // MT9802 (MST9U6) Dual-Mode 3840x1080 @ 320 Hz parallel scaler pipes:
-    //   SC0 (0x0014xxxx) = Left half  (x = 0..1919)
-    //   SC1 (0x0015xxxx) = Right half (x = 1920..3839)
-    private const uint REG_SC0_HSP_RATIO  = 0x0014230E;
-    private const uint REG_SC0_VSP_RATIO  = 0x00142312;
-    private const uint REG_SC0_HSP_FILTER = 0x00142316;
-    private const uint REG_SC0_VSP_FILTER = 0x00142317;
-    private const uint REG_SC1_HSP_RATIO  = 0x0015230E;
-    private const uint REG_SC1_VSP_RATIO  = 0x00152312;
-    private const uint REG_SC1_HSP_FILTER = 0x00152316;
-    private const uint REG_SC1_VSP_FILTER = 0x00152317;
-
-    private static string ToHex(byte[] buf)
+    // All 4 scaler pipe banks explicitly mapped in FW M001 MDrv_ReadByte (0x004E7A09) & MDrv_WriteByte (0x004E815A):
+    //   SC0 = 0x0014xxxx (HW bank 0x2F00 — Primary / Left half, verified live on LHC907D)
+    //   SC1 = 0x0015xxxx (HW bank 0x2B00 — Secondary pipe A, idle on LHC907D)
+    //   SC2 = 0x0024xxxx (HW bank 0x3100 — Secondary pipe B, probed automatically)
+    //   SC3 = 0x0025xxxx (HW bank 0x2D00 — Secondary pipe C, probed automatically)
+    private struct PipeInfo
     {
-        if (buf == null) return "<null>";
-        return BitConverter.ToString(buf).Replace("-", " ");
+        public string Name;
+        public uint BaseRatio;
+        public uint FilterAddr;
+        public byte[] Raw;
+        public uint Hsp;
+        public uint Vsp;
+        public byte FilterH;
+        public byte FilterV;
+        public bool IsActiveFhd2x;
     }
 
-    private static bool VerifyHandshake(ITitanRawDdcTransport t, out string diag)
+    private static string _lastRiuDiag = "";
+
+    private static bool VerifyHandshake(ITitanRawDdc t, out string rawReply)
     {
+        rawReply = "(none)";
         byte[] rx = new byte[10];
-        diag = "";
         for (int a = 0; a < 4; a++)
         {
             if (a > 0) Thread.Sleep(120);
             Array.Clear(rx, 0, rx.Length);
-            int wRes = t.DdcWriteRaw(new byte[] { 0xCC, 0xF1 });
-            if (wRes != 0)
-            {
-                diag = "attempt " + (a + 1) + ": write=0x" + wRes.ToString("X8");
-                continue;
-            }
+            int wrc = t.DdcWriteRaw(new byte[] { 0xCC, 0xF1 });
+            if (wrc != 0) { rawReply = "write_err=0x" + wrc.ToString("X8"); continue; }
             Thread.Sleep(80);
-            bool rOk = t.DdcReadRaw(rx);
-            diag = "attempt " + (a + 1) + ": write=0 read=" + rOk + " rx=[" + ToHex(rx) + "]";
-            if (!rOk) continue;
+            if (!t.DdcReadRaw(rx)) { rawReply = "read_err"; continue; }
+            rawReply = TitanDdcPacket.HexBytes(rx, 8);
             if (rx[0] == 0x6E && rx[1] == 0x84 && rx[2] == 0xEF && rx[3] == 0xCD && rx[4] == 0xAB && rx[5] == 0x89)
             {
                 byte chk = (byte)(0x50 ^ rx[0] ^ rx[1] ^ rx[2] ^ rx[3] ^ rx[4] ^ rx[5]);
                 if (rx[6] == chk) return true;
-                diag += " (bad chk: got 0x" + rx[6].ToString("X2") + " exp 0x" + chk.ToString("X2") + ")";
+                rawReply += " (bad_chk exp=0x" + chk.ToString("X2") + ")";
             }
         }
         return false;
     }
 
-    private static string ReadMstarToolVersion(ITitanRawDdcTransport t)
+    private static string Read0xCCAsciiInfoOnly(ITitanRawDdc t, byte subcmd)
     {
-        byte[] rx = new byte[16];
-        for (int a = 0; a < 2; a++)
+        byte[] rx = new byte[36];
+        for (int a = 0; a < 3; a++)
         {
             if (a > 0) Thread.Sleep(100);
             Array.Clear(rx, 0, rx.Length);
-            if (t.DdcWriteRaw(new byte[] { 0xCC, 0x3A }) != 0) continue;
+            if (t.DdcWriteRaw(new byte[] { 0xCC, subcmd }) != 0) continue;
             Thread.Sleep(80);
             if (!t.DdcReadRaw(rx)) continue;
             if (rx[0] == 0x6E && (rx[1] & 0x80) != 0)
             {
-                int len = rx[1] & 0x7F;
-                if (len > 0 && len + 2 <= rx.Length)
-                    return System.Text.Encoding.ASCII.GetString(rx, 2, len).Trim('\0') + " (raw: " + ToHex(rx) + ")";
+                int n = rx[1] & 0x7F;
+                if (n >= 1 && n + 2 <= rx.Length)
+                {
+                    var sb = new StringBuilder();
+                    for (int i = 0; i < n; i++)
+                    {
+                        byte c = rx[2 + i];
+                        if (c == 0) break;
+                        sb.Append(c >= 32 && c <= 126 ? (char)c : '.');
+                    }
+                    return "\"" + sb.ToString() + "\" [" + TitanDdcPacket.HexBytes(rx, Math.Min(n + 3, 18)) + "]";
+                }
             }
-            return "unexpected raw: [" + ToHex(rx) + "]";
         }
-        return "read failed";
+        return "(no reply; non-fatal)";
     }
 
-    private static string _lastRiuDiag = "";
-
-    private static int ReadRiuByte(ITitanRawDdcTransport t, uint addr)
+    private static int ReadRiuByte(ITitanRawDdc t, uint addr)
     {
         byte[] cmd = new byte[] { 0xCC, 0xA8, (byte)(addr >> 24), (byte)(addr >> 16), (byte)(addr >> 8), (byte)(addr & 0xFF) };
         byte[] rx = new byte[8];
@@ -619,31 +670,41 @@ public class TitanP275mvPlusHspControl
         {
             if (a > 0) Thread.Sleep(120);
             Array.Clear(rx, 0, rx.Length);
-            int wRes = t.DdcWriteRaw(cmd);
-            if (wRes != 0) { lastErr = -1; _lastRiuDiag = "0x" + addr.ToString("X8") + " write=0x" + wRes.ToString("X8"); continue; }
+            int wrc = t.DdcWriteRaw(cmd);
+            if (wrc != 0) { lastErr = -1; _lastRiuDiag = "0x" + addr.ToString("X8") + " write_err=0x" + wrc.ToString("X8"); continue; }
             Thread.Sleep(80);
-            if (!t.DdcReadRaw(rx)) { lastErr = -2; _lastRiuDiag = "0x" + addr.ToString("X8") + " read=false"; continue; }
-            if (rx[0] != 0x6E || rx[1] != 0x81) { lastErr = -3; _lastRiuDiag = "0x" + addr.ToString("X8") + " rx=[" + ToHex(rx) + "]"; continue; }
+            if (!t.DdcReadRaw(rx)) { lastErr = -2; _lastRiuDiag = "0x" + addr.ToString("X8") + " read_err"; continue; }
+            if (rx[0] != 0x6E || rx[1] != 0x81) { lastErr = -3; _lastRiuDiag = "0x" + addr.ToString("X8") + " raw=[" + TitanDdcPacket.HexBytes(rx, 8) + "]"; continue; }
             byte chk = (byte)(0x50 ^ rx[0] ^ rx[1] ^ rx[2]);
-            if (rx[3] != chk) { lastErr = -4; _lastRiuDiag = "0x" + addr.ToString("X8") + " badchk rx=[" + ToHex(rx) + "]"; continue; }
+            if (rx[3] != chk) { lastErr = -4; _lastRiuDiag = "0x" + addr.ToString("X8") + " badchk raw=[" + TitanDdcPacket.HexBytes(rx, 8) + "]"; continue; }
             return rx[2];
         }
         return lastErr;
     }
 
-    private static bool TryReadU32LE(ITitanRawDdcTransport t, uint baseAddr, out uint val)
+    private static bool TryReadBlock(ITitanRawDdc t, uint baseAddr, int len, out byte[] block)
     {
-        val = 0;
-        for (uint i = 0; i < 4; i++)
+        block = new byte[len];
+        for (int i = 0; i < len; i++)
         {
-            int b = ReadRiuByte(t, baseAddr + i);
+            int b = ReadRiuByte(t, baseAddr + (uint)i);
             if (b < 0) return false;
-            val |= (uint)b << (int)(i * 8);
+            block[i] = (byte)b;
         }
         return true;
     }
 
-    private static int SetAndVerify(ITitanRawDdcTransport t, uint addr, byte val)
+    private static bool TryReadPipeBlock(ITitanRawDdc t, uint baseAddr, out byte[] block)
+    {
+        return TryReadBlock(t, baseAddr, 10, out block); // 0x230E..0x2317 (10 bytes)
+    }
+
+    private static uint LeU32(byte[] b, int off)
+    {
+        return (uint)(b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24));
+    }
+
+    private static int SetAndVerify(ITitanRawDdc t, uint addr, byte val)
     {
         byte[] cmd = new byte[] { 0xCC, 0xA7, (byte)(addr >> 24), (byte)(addr >> 16), (byte)(addr >> 8), (byte)(addr & 0xFF), val };
         int rb = -1;
@@ -660,115 +721,142 @@ public class TitanP275mvPlusHspControl
 
     private static string FmtByte(int v) { return v >= 0 ? "0x" + v.ToString("X2") : "ERR(" + v + ")"; }
 
-    public static void Run(string mode, string targetEdidId)
+    public static void Run(string mode, string customEdidId)
     {
-        var nv = new TitanNvApiTransport();
-        var amd = new TitanAdl2Transport();
-        var igcl = new TitanIgclTransport();
-        ITitanRawDdcTransport[] candidates = new ITitanRawDdcTransport[] { nv, amd, igcl };
+        string[] targets = string.IsNullOrWhiteSpace(customEdidId)
+            ? TitanDdcPacket.DEFAULT_EDID_IDS
+            : new string[] { customEdidId.Trim() };
 
-        ITitanRawDdcTransport active = null;
-        var seen = new List<string>();
+        var candidates = new ITitanRawDdc[]
+        {
+            new TitanNvApiTransport(),
+            new TitanAdl2Transport(),
+            new TitanIgclTransport()
+        };
+
+        ITitanRawDdc active = null;
         foreach (var c in candidates)
         {
-            bool ok = c.TryBindTarget(targetEdidId);
-            foreach (var d in c.DetectedDisplays)
-                if (!seen.Contains(d)) seen.Add(d);
-            if (ok) { active = c; break; }
+            if (c.TryBindTarget(targets)) { active = c; break; }
             c.Dispose();
         }
+
         if (active == null)
         {
-            Console.WriteLine("Target EDID '" + targetEdidId + "' not found on NVIDIA NVAPI, AMD ADL2, or Intel IGCL.");
-            if (seen.Count > 0)
-            {
-                Console.WriteLine("Detected displays:");
-                foreach (var s in seen) Console.WriteLine("  - " + s);
-                Console.WriteLine("If your P275MV Plus reports a different EDID ID above, re-run with: -Mode status -EdidId <ID>");
-            }
-            if (!string.IsNullOrEmpty(igcl.LastError)) Console.WriteLine("  Intel IGCL detail: " + igcl.LastError);
+            Console.WriteLine("Titan Army P275MV Plus (" + string.Join("/", targets) + ") not found on NVIDIA NVAPI, AMD ADL2, or Intel IGCL.");
+            Console.WriteLine("Tip: run titan_p275mv_plus_hsp_integer_diag.ps1 for full GPU/EDID scan details.");
             return;
         }
 
         using (active)
         {
-            Console.WriteLine("Backend: " + active.VendorName + " (EDID locked: " + targetEdidId + ")");
-            string hsDiag;
-            if (!VerifyHandshake(active, out hsDiag))
+            Console.WriteLine("Backend: " + active.VendorName + " (EDID locked: " + active.MatchedEdidSummary + ")");
+
+            string hsRaw;
+            if (!VerifyHandshake(active, out hsRaw))
             {
-                Console.WriteLine("ERROR: MStar 0xCC 0xF1 handshake failed (check Admin rights on Intel, DDC/CI enabled in OSD, or cable/driver).");
-                Console.WriteLine("  Diag: " + hsDiag);
+                Console.WriteLine("ERROR: MStar 0xCC 0xF1 handshake failed (check OSD DDC/CI=On, cable/driver, or Admin rights on Intel).");
                 return;
             }
-            Console.WriteLine("Handshake: 0xCC 0xF1 -> EF CD AB 89 OK");
-            if (mode == "status")
+
+            // Probe safely mapped MT9802 scaler pipes (SC0=0x0014 primary; SC1/SC2/SC3 auto-detected if active)
+            var pipes = new PipeInfo[]
             {
-                Console.WriteLine("ToolVer (0xCC 0x3A): " + ReadMstarToolVersion(active));
+                new PipeInfo { Name = "SC0", BaseRatio = 0x0014230E, FilterAddr = 0x00142316 },
+                new PipeInfo { Name = "SC1", BaseRatio = 0x0015230E, FilterAddr = 0x00152316 },
+                new PipeInfo { Name = "SC2", BaseRatio = 0x0024230E, FilterAddr = 0x00242316 },
+                new PipeInfo { Name = "SC3", BaseRatio = 0x0025230E, FilterAddr = 0x00252316 }
+            };
+
+            var activePipes = new List<PipeInfo>();
+            for (int i = 0; i < pipes.Length; i++)
+            {
+                byte[] blk;
+                if (!TryReadPipeBlock(active, pipes[i].BaseRatio, out blk))
+                {
+                    Console.WriteLine("ERROR: RIU read failed on " + pipes[i].Name + ".");
+                    return;
+                }
+                pipes[i].Raw = blk;
+                pipes[i].Hsp = LeU32(blk, 0);
+                pipes[i].Vsp = LeU32(blk, 4);
+                pipes[i].FilterH = blk[8];
+                pipes[i].FilterV = blk[9];
+                pipes[i].IsActiveFhd2x = (pipes[i].Hsp == 0x01080000 && pipes[i].Vsp == 0x00000000);
+                if (pipes[i].IsActiveFhd2x) activePipes.Add(pipes[i]);
             }
 
-            uint hsp0 = 0, vsp0 = 0, hsp1 = 0, vsp1 = 0;
-            bool okRatio = TryReadU32LE(active, REG_SC0_HSP_RATIO, out hsp0)
-                        && TryReadU32LE(active, REG_SC0_VSP_RATIO, out vsp0)
-                        && TryReadU32LE(active, REG_SC1_HSP_RATIO, out hsp1);
-            if (mode == "status") TryReadU32LE(active, REG_SC1_VSP_RATIO, out vsp1);
-            int f0 = ReadRiuByte(active, REG_SC0_HSP_FILTER);
-            int f1 = ReadRiuByte(active, REG_SC1_HSP_FILTER);
-            Console.WriteLine("SC0(L) 0x00142316: HSP=0x" + hsp0.ToString("X8") + " VSP=0x" + vsp0.ToString("X8") + " HSP_Filter=" + FmtByte(f0));
-            Console.WriteLine("SC1(R) 0x00152316: HSP=0x" + hsp1.ToString("X8") + (mode == "status" ? " VSP=0x" + vsp1.ToString("X8") : "") + " HSP_Filter=" + FmtByte(f1));
-            if (mode == "status")
+            bool sc0Active = pipes[0].IsActiveFhd2x;
+            bool allFiltersKnown = (activePipes.Count > 0);
+            bool allInteger = (activePipes.Count > 0);
+            bool allStock = (activePipes.Count > 0);
+            var summary = new List<string>();
+            foreach (var p in activePipes)
             {
-                int vf0 = ReadRiuByte(active, REG_SC0_VSP_FILTER);
-                int vf1 = ReadRiuByte(active, REG_SC1_VSP_FILTER);
-                Console.WriteLine("VSP_Filter (0x142317 / 0x152317): SC0(L)=" + FmtByte(vf0) + " SC1(R)=" + FmtByte(vf1));
+                summary.Add(p.Name + "=0x" + p.FilterH.ToString("X2"));
+                if (p.FilterH != 0x03 && p.FilterH != 0x00) allFiltersKnown = false;
+                if (p.FilterH != 0x00) allInteger = false;
+                if (p.FilterH != 0x03) allStock = false;
             }
-            if (!okRatio || f0 < 0 || f1 < 0)
-            {
-                Console.WriteLine("  Last RIU Diag: " + _lastRiuDiag);
-            }
-
-            bool isDualModeFhd = okRatio && hsp0 == 0x01080000 && vsp0 == 0x00000000 && hsp1 == 0x01080000;
 
             if (mode == "status")
             {
-                if (!okRatio) Console.WriteLine("State: RATIO_READ_ERR");
-                else if (!isDualModeFhd) Console.WriteLine("State: Not in 1920x1080 Dual-Mode (e.g. 4K 160 Hz)");
-                else if (f0 == 0x00 && f1 == 0x00) Console.WriteLine("State: Native 2x2 Integer Scaling ACTIVE (SC0=0x00, SC1=0x00)");
-                else if (f0 == 0x03 && f1 == 0x03) Console.WriteLine("State: Stock Bilinear (SC0=0x03, SC1=0x03)");
-                else Console.WriteLine("State: Mixed (SC0=" + FmtByte(f0) + ", SC1=" + FmtByte(f1) + ")");
+                if (!sc0Active)
+                    Console.WriteLine("State: Not in 1920x1080 Dual-Mode (SC0 HSP=0x" + pipes[0].Hsp.ToString("X8") + " VSP=0x" + pipes[0].Vsp.ToString("X8") + ")");
+                else if (allInteger)
+                    Console.WriteLine("State: Native 2x2 Integer Scaling ACTIVE (" + string.Join(" ", summary.ToArray()) + ")");
+                else if (allStock)
+                    Console.WriteLine("State: Stock Bilinear (" + string.Join(" ", summary.ToArray()) + ")");
+                else
+                    Console.WriteLine("State: Unexpected/Mixed (" + string.Join(" ", summary.ToArray()) + ")");
                 return;
             }
 
             if (mode == "on" || mode == "test")
             {
-                if (!isDualModeFhd)
+                if (!sc0Active)
                 {
-                    Console.WriteLine("Refused: switch monitor to 1920x1080 Dual-Mode first (expected SC0/SC1 HSP=0x01080000, VSP=0x00000000).");
+                    Console.WriteLine("Refused: switch monitor to 1920x1080 Dual-Mode first.");
+                    return;
+                }
+                if (!allFiltersKnown)
+                {
+                    Console.WriteLine("Refused: unexpected initial SC_BK23_16 (" + string.Join(" ", summary.ToArray()) + "). Run titan_p275mv_plus_hsp_integer_diag.ps1.");
                     return;
                 }
             }
 
             if (mode == "on")
             {
-                int a0 = SetAndVerify(active, REG_SC0_HSP_FILTER, 0x00);
-                int a1 = SetAndVerify(active, REG_SC1_HSP_FILTER, 0x00);
-                Console.WriteLine("Set 0x00 (Bypass/Nearest) on BOTH halves. Readback: SC0(L)=" + FmtByte(a0) + " SC1(R)=" + FmtByte(a1));
+                var rbList = new List<string>();
+                foreach (var p in activePipes)
+                    rbList.Add(p.Name + "=" + FmtByte(SetAndVerify(active, p.FilterAddr, 0x00)));
+                Console.WriteLine("Set 0x00 (Nearest/Integer). Readback: " + string.Join(" ", rbList.ToArray()));
             }
             else if (mode == "off")
             {
-                int a0 = SetAndVerify(active, REG_SC0_HSP_FILTER, 0x03);
-                int a1 = SetAndVerify(active, REG_SC1_HSP_FILTER, 0x03);
-                Console.WriteLine("Restored 0x03 (Bilinear) on BOTH halves. Readback: SC0(L)=" + FmtByte(a0) + " SC1(R)=" + FmtByte(a1));
+                var toRestore = new List<PipeInfo>();
+                toRestore.Add(pipes[0]);
+                for (int i = 1; i < pipes.Length; i++)
+                    if (pipes[i].IsActiveFhd2x) toRestore.Add(pipes[i]);
+
+                var rbList = new List<string>();
+                foreach (var p in toRestore)
+                    rbList.Add(p.Name + "=" + FmtByte(SetAndVerify(active, p.FilterAddr, 0x03)));
+                Console.WriteLine("Restored 0x03 (Bilinear). Readback: " + string.Join(" ", rbList.ToArray()));
             }
             else if (mode == "test")
             {
-                Console.WriteLine("Writing 0x00 to BOTH SC0(L) & SC1(R) for 7 seconds...");
-                int d0 = SetAndVerify(active, REG_SC0_HSP_FILTER, 0x00);
-                int d1 = SetAndVerify(active, REG_SC1_HSP_FILTER, 0x00);
-                Console.WriteLine("Readback DURING: SC0(L)=" + FmtByte(d0) + " SC1(R)=" + FmtByte(d1));
+                Console.WriteLine("Testing 0x00 (Nearest/Integer) for 7 seconds...");
+                var durList = new List<string>();
+                foreach (var p in activePipes)
+                    durList.Add(p.Name + "=" + FmtByte(SetAndVerify(active, p.FilterAddr, 0x00)));
+                Console.WriteLine("During: " + string.Join(" ", durList.ToArray()));
                 Thread.Sleep(7000);
-                int r0 = SetAndVerify(active, REG_SC0_HSP_FILTER, 0x03);
-                int r1 = SetAndVerify(active, REG_SC1_HSP_FILTER, 0x03);
-                Console.WriteLine("Restored 0x03. Readback AFTER: SC0(L)=" + FmtByte(r0) + " SC1(R)=" + FmtByte(r1));
+                var aftList = new List<string>();
+                foreach (var p in activePipes)
+                    aftList.Add(p.Name + "=" + FmtByte(SetAndVerify(active, p.FilterAddr, 0x03)));
+                Console.WriteLine("Restored 0x03. After: " + string.Join(" ", aftList.ToArray()));
             }
         }
     }

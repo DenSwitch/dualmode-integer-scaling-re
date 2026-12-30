@@ -2,7 +2,7 @@
 
 > **Target:** KTC M27P6 (`MONITOR\SKG2774`, SoC `MT9801VWQTBG M12Y` / `MST9U6`, Open Cell `M270QAN07.6`).
 > **Firmware Analyzed:** `M27P6 USA-1.0.8.bin` (`KSDA25050174`, `20250806`).
-> **Status:** **✅ Live Hardware & Macro-Photo Verified** on a physical KTC M27P6 (`SKG2774`, AMD ADL2).
+> **Status:** **✅ Live Hardware & Macro-Photo Verified** on a physical KTC M27P6 (`SKG2774`, AMD ADL2; verified by [u/Tobek96](https://www.reddit.com/user/Tobek96/)).
 
 ## Subpixel Macro Comparison (Native 4K Reference vs FHD `320 Hz`, `SC0 = 0x00`)
 
