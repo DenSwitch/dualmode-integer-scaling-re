@@ -55,6 +55,8 @@ powershell -ExecutionPolicy Bypass -File ".\ktc_hsp_integer.ps1" -Mode on
 powershell -ExecutionPolicy Bypass -File ".\ktc_hsp_integer.ps1" -Mode off
 ```
 
+> **Cross-Input Control (Live-Verified on M27P6S):** Switching inputs resets `SC_BK23_16` back to stock (`0x03`), **however** the inactive DisplayPort input still responds to `0xCC` while another input is active. Confirmed live on M27P6S with **USB-C** as the active `1920 × 1080` Dual-Mode input and the script executed from a PC connected over the inactive **DisplayPort** cable — the `0x00` override applies directly to the active USB-C picture (useful for consoles, handhelds, or Macs without running scripts on the second device).
+
 ---
 
 ## Methods 2 & 3: Bypassing `HSP` via `3840 × 1080` Wire Timing (Zero Monitor Writes)

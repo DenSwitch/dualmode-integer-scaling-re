@@ -1,24 +1,54 @@
-param(
+﻿param(
     [ValidateSet("status", "test", "on", "off")]
-    [string]$Mode = "status"
+    [string]$Mode = "status",
+    [string]$Output = "",
+    [switch]$All
 )
+
+# ============================================================================
+# KTC M27P6S (MT9802 / MST9U6, EDID: SKG27AE) Dual-Mode 1920x1080 @ 320 Hz
+# Volatile 2x2 Nearest-Neighbor Override (SC0 0x00142316 + SC1 0x00152316)
+# (NVIDIA NVAPI + AMD ADL2 + Intel IGCL)
+#
+# Usage:
+#   powershell -ExecutionPolicy Bypass -File .\ktc_hsp_integer.ps1 -Mode status
+#   powershell -ExecutionPolicy Bypass -File .\ktc_hsp_integer.ps1 -Mode on
+#   powershell -ExecutionPolicy Bypass -File .\ktc_hsp_integer.ps1 -Mode off
+#   powershell -ExecutionPolicy Bypass -File .\ktc_hsp_integer.ps1 -Mode test
+# Multi-monitor (multiple SKG27AE connected — run -Mode status first to list <output_key> values):
+#   powershell -ExecutionPolicy Bypass -File .\ktc_hsp_integer.ps1 -Mode on -Output <output_key>
+#   powershell -ExecutionPolicy Bypass -File .\ktc_hsp_integer.ps1 -Mode on -All
+# (Intel GPUs require running PowerShell as Administrator.)
+# ============================================================================
 
 $code = @"
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 
-public interface IRawDdcTransport : IDisposable
+public interface IKtcDisplayEndpoint
 {
-    string VendorName { get; }
-    bool TryBindSkg27ae();
+    string BackendName { get; }
+    string OutputKey { get; }
+    string EdidId { get; }
+    string EdidSummary { get; }
     int DdcWriteRaw(byte[] payload);
     bool DdcReadRaw(byte[] rx);
 }
 
+public interface IKtcDisplayProvider : IDisposable
+{
+    string VendorName { get; }
+    string LastError { get; }
+    List<IKtcDisplayEndpoint> EnumerateDisplays();
+}
+
 public static class DdcPacket
 {
+    public const string TARGET_EDID_ID = "SKG27AE";
+
     public static byte[] BuildWritePayload(byte[] payload)
     {
         byte lenByte = (byte)(0x80 | payload.Length);
@@ -41,12 +71,68 @@ public static class DdcPacket
                   + (char)((mfg & 31) + 64)
                   + pid.ToString("X4");
     }
+
+    public static string ParseEdidName(byte[] edid)
+    {
+        if (edid == null || edid.Length < 128) return "";
+        int[] dtds = new int[] { 0x36, 0x48, 0x5A, 0x6C };
+        foreach (int d in dtds)
+        {
+            if (edid[d] == 0 && edid[d + 1] == 0 && edid[d + 2] == 0 && edid[d + 3] == 0xFC)
+            {
+                var sb = new StringBuilder();
+                for (int k = 5; k < 18; k++)
+                {
+                    byte c = edid[d + k];
+                    if (c == 0x0A || c == 0x00) break;
+                    if (c >= 32 && c <= 126) sb.Append((char)c);
+                }
+                return sb.ToString().Trim();
+            }
+        }
+        return "";
+    }
+
+    public static string ParseEdidSerial(byte[] edid)
+    {
+        if (edid == null || edid.Length < 128) return "";
+        int[] dtds = new int[] { 0x36, 0x48, 0x5A, 0x6C };
+        foreach (int d in dtds)
+        {
+            if (edid[d] == 0 && edid[d + 1] == 0 && edid[d + 2] == 0 && edid[d + 3] == 0xFF)
+            {
+                var sb = new StringBuilder();
+                for (int k = 5; k < 18; k++)
+                {
+                    byte c = edid[d + k];
+                    if (c == 0x0A || c == 0x00) break;
+                    if (c >= 32 && c <= 126) sb.Append((char)c);
+                }
+                string s = sb.ToString().Trim();
+                if (s.Length > 0) return s;
+            }
+        }
+        uint num = (uint)(edid[12] | (edid[13] << 8) | (edid[14] << 16) | (edid[15] << 24));
+        return num != 0 ? num.ToString("X8") : "";
+    }
+
+    public static string ParseEdidSummary(byte[] edid)
+    {
+        if (edid == null || edid.Length < 128) return "(invalid EDID)";
+        string id = ParseEdidId(edid);
+        string name = ParseEdidName(edid);
+        string sn = ParseEdidSerial(edid);
+        int week = edid[16];
+        int year = 1990 + edid[17];
+        return id + " Name=\"" + name + "\"" + (sn != "" ? " SN=" + sn : "") + " Mfg=" + year + "w" + week.ToString("D2") + " Size=" + edid[21] + "x" + edid[22] + "cm";
+    }
 }
 
 // ==================== 1. NVIDIA NVAPI (VERIFIED LIVE) ====================
-public class NvApiTransport : IRawDdcTransport
+public class NvApiProvider : IKtcDisplayProvider
 {
     public string VendorName { get { return "NVIDIA NVAPI"; } }
+    public string LastError { get; private set; }
 
     [DllImport("nvapi64.dll", EntryPoint = "nvapi_QueryInterface", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr NvAPI_QueryInterface(uint id);
@@ -85,32 +171,87 @@ public class NvApiTransport : IRawDdcTransport
         public uint bIsPortIdSet;
     }
 
-    private NvAPI_I2CWrite_t _w;
-    private NvAPI_I2CRead_t _r;
-    private IntPtr _gpu = IntPtr.Zero;
-    private uint _mask = 0;
+    private sealed class Endpoint : IKtcDisplayEndpoint
+    {
+        private readonly NvAPI_I2CWrite_t _w;
+        private readonly NvAPI_I2CRead_t _r;
+        private readonly IntPtr _gpu;
+        private readonly uint _mask;
+
+        public string BackendName { get { return "NVIDIA NVAPI"; } }
+        public string OutputKey { get; private set; }
+        public string EdidId { get; private set; }
+        public string EdidSummary { get; private set; }
+
+        public Endpoint(NvAPI_I2CWrite_t w, NvAPI_I2CRead_t r, IntPtr gpu, uint mask, string key, byte[] edid)
+        {
+            _w = w; _r = r; _gpu = gpu; _mask = mask;
+            OutputKey = key;
+            EdidId = DdcPacket.ParseEdidId(edid);
+            EdidSummary = DdcPacket.ParseEdidSummary(edid);
+        }
+
+        public int DdcWriteRaw(byte[] payload)
+        {
+            byte[] tx = DdcPacket.BuildWritePayload(payload);
+            byte[] reg = new byte[] { 0x51 };
+            GCHandle hReg = GCHandle.Alloc(reg, GCHandleType.Pinned);
+            GCHandle hTx = GCHandle.Alloc(tx, GCHandleType.Pinned);
+            try
+            {
+                var info = new NV_I2C_INFO_V3
+                {
+                    version = (uint)(Marshal.SizeOf(typeof(NV_I2C_INFO_V3)) | (3 << 16)),
+                    displayMask = _mask, bIsDDCPort = 1, i2cDevAddress = 0x6E,
+                    pbI2cRegAddress = hReg.AddrOfPinnedObject(), regAddrSize = 1,
+                    pbData = hTx.AddrOfPinnedObject(), cbSize = (uint)tx.Length,
+                    i2cSpeed = 0xFFFF, i2cSpeedKhz = 0
+                };
+                return _w(_gpu, ref info);
+            }
+            finally { hReg.Free(); hTx.Free(); }
+        }
+
+        public bool DdcReadRaw(byte[] rx)
+        {
+            GCHandle hRx = GCHandle.Alloc(rx, GCHandleType.Pinned);
+            try
+            {
+                var info = new NV_I2C_INFO_V3
+                {
+                    version = (uint)(Marshal.SizeOf(typeof(NV_I2C_INFO_V3)) | (3 << 16)),
+                    displayMask = _mask, bIsDDCPort = 1, i2cDevAddress = 0x6F,
+                    pbI2cRegAddress = IntPtr.Zero, regAddrSize = 0,
+                    pbData = hRx.AddrOfPinnedObject(), cbSize = (uint)rx.Length,
+                    i2cSpeed = 0xFFFF, i2cSpeedKhz = 0
+                };
+                return _r(_gpu, ref info) == 0;
+            }
+            finally { hRx.Free(); }
+        }
+    }
 
     private static T GetFunc<T>(uint id) where T : class
     {
         IntPtr p = NvAPI_QueryInterface(id);
-        if (p == IntPtr.Zero) return null;
-        return Marshal.GetDelegateForFunctionPointer(p, typeof(T)) as T;
+        return p == IntPtr.Zero ? null : Marshal.GetDelegateForFunctionPointer(p, typeof(T)) as T;
     }
 
-    public bool TryBindSkg27ae()
+    public List<IKtcDisplayEndpoint> EnumerateDisplays()
     {
+        var list = new List<IKtcDisplayEndpoint>();
         try
         {
             var init = GetFunc<NvAPI_Initialize_t>(0x0150E828);
             var enumGpus = GetFunc<NvAPI_EnumPhysicalGPUs_t>(0xE5AC921F);
             var getActive = GetFunc<NvAPI_GPU_GetActiveOutputs_t>(0xE3E89B6F);
             var getEdid = GetFunc<NvAPI_GPU_GetEDID_t>(0x37D32E69);
-            _w = GetFunc<NvAPI_I2CWrite_t>(0xE812EB07);
-            _r = GetFunc<NvAPI_I2CRead_t>(0x2FDE12C5);
-            if (init == null || init() != 0) return false;
+            var w = GetFunc<NvAPI_I2CWrite_t>(0xE812EB07);
+            var r = GetFunc<NvAPI_I2CRead_t>(0x2FDE12C5);
+            if (init == null || init() != 0) return list;
 
             IntPtr[] gpus = new IntPtr[64]; uint count = 0;
-            if (enumGpus(gpus, out count) != 0) return false;
+            if (enumGpus(gpus, out count) != 0) return list;
 
             for (int g = 0; g < count; g++)
             {
@@ -122,66 +263,22 @@ public class NvApiTransport : IRawDdcTransport
                     if ((active & m) == 0) continue;
                     var edid = new NV_EDID_V3 { version = (uint)(Marshal.SizeOf(typeof(NV_EDID_V3)) | (3 << 16)), EDID_Data = new byte[256] };
                     if (getEdid(gpus[g], m, ref edid) == 0 && edid.sizeofEDID >= 128)
-                    {
-                        if (DdcPacket.ParseEdidId(edid.EDID_Data) == "SKG27AE")
-                        {
-                            _gpu = gpus[g]; _mask = m;
-                            return true;
-                        }
-                    }
+                        list.Add(new Endpoint(w, r, gpus[g], m, "nvapi:gpu" + g + "/out" + bit, edid.EDID_Data));
                 }
             }
         }
-        catch { }
-        return false;
-    }
-
-    public int DdcWriteRaw(byte[] payload)
-    {
-        byte[] tx = DdcPacket.BuildWritePayload(payload);
-        byte[] reg = new byte[] { 0x51 };
-        GCHandle hReg = GCHandle.Alloc(reg, GCHandleType.Pinned);
-        GCHandle hTx = GCHandle.Alloc(tx, GCHandleType.Pinned);
-        try
-        {
-            var info = new NV_I2C_INFO_V3
-            {
-                version = (uint)(Marshal.SizeOf(typeof(NV_I2C_INFO_V3)) | (3 << 16)),
-                displayMask = _mask, bIsDDCPort = 1, i2cDevAddress = 0x6E,
-                pbI2cRegAddress = hReg.AddrOfPinnedObject(), regAddrSize = 1,
-                pbData = hTx.AddrOfPinnedObject(), cbSize = (uint)tx.Length,
-                i2cSpeed = 0xFFFF, i2cSpeedKhz = 0
-            };
-            return _w(_gpu, ref info);
-        }
-        finally { hReg.Free(); hTx.Free(); }
-    }
-
-    public bool DdcReadRaw(byte[] rx)
-    {
-        GCHandle hRx = GCHandle.Alloc(rx, GCHandleType.Pinned);
-        try
-        {
-            var info = new NV_I2C_INFO_V3
-            {
-                version = (uint)(Marshal.SizeOf(typeof(NV_I2C_INFO_V3)) | (3 << 16)),
-                displayMask = _mask, bIsDDCPort = 1, i2cDevAddress = 0x6F,
-                pbI2cRegAddress = IntPtr.Zero, regAddrSize = 0,
-                pbData = hRx.AddrOfPinnedObject(), cbSize = (uint)rx.Length,
-                i2cSpeed = 0xFFFF, i2cSpeedKhz = 0
-            };
-            return _r(_gpu, ref info) == 0;
-        }
-        finally { hRx.Free(); }
+        catch (Exception ex) { LastError = ex.Message; }
+        return list;
     }
 
     public void Dispose() { }
 }
 
 // ==================== 2. AMD ADL2 (atiadlxx.dll - VERIFIED LIVE) ====================
-public class Adl2Transport : IRawDdcTransport
+public class Adl2Provider : IKtcDisplayProvider
 {
     public string VendorName { get { return "AMD ADL2 (atiadlxx.dll)"; } }
+    public string LastError { get; private set; }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr ADL_Main_Memory_Alloc_t(int size);
@@ -234,9 +331,44 @@ public class Adl2Transport : IRawDdcTransport
         [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)] public int[] iReserved;
     }
 
+    private sealed class Endpoint : IKtcDisplayEndpoint
+    {
+        private readonly IntPtr _ctx;
+        private readonly int _adp;
+        private readonly int _disp;
+
+        public string BackendName { get { return "AMD ADL2 (atiadlxx.dll)"; } }
+        public string OutputKey { get; private set; }
+        public string EdidId { get; private set; }
+        public string EdidSummary { get; private set; }
+
+        public Endpoint(IntPtr ctx, int adp, int disp, string key, byte[] edid)
+        {
+            _ctx = ctx; _adp = adp; _disp = disp;
+            OutputKey = key;
+            EdidId = DdcPacket.ParseEdidId(edid);
+            EdidSummary = DdcPacket.ParseEdidSummary(edid);
+        }
+
+        public int DdcWriteRaw(byte[] payload)
+        {
+            byte[] body = DdcPacket.BuildWritePayload(payload);
+            byte[] pkt = new byte[body.Length + 2];
+            pkt[0] = 0x6E; pkt[1] = 0x51;
+            Array.Copy(body, 0, pkt, 2, body.Length);
+            int recvLen = 0;
+            return ADL2_Display_DDCBlockAccess_Get(_ctx, _adp, _disp, 0, 0, pkt.Length, pkt, ref recvLen, null);
+        }
+
+        public bool DdcReadRaw(byte[] rx)
+        {
+            byte[] readAddr = new byte[] { 0x6F };
+            int recvLen = rx.Length;
+            return ADL2_Display_DDCBlockAccess_Get(_ctx, _adp, _disp, 0, 0, 1, readAddr, ref recvLen, rx) == 0;
+        }
+    }
+
     private IntPtr _ctx = IntPtr.Zero;
-    private int _adapterIdx = -1;
-    private int _displayIdx = -1;
     private readonly List<IntPtr> _allocs = new List<IntPtr>();
     private ADL_Main_Memory_Alloc_t _allocCb;
 
@@ -247,14 +379,16 @@ public class Adl2Transport : IRawDdcTransport
         return p;
     }
 
-    public bool TryBindSkg27ae()
+    public List<IKtcDisplayEndpoint> EnumerateDisplays()
     {
+        var list = new List<IKtcDisplayEndpoint>();
+        var dedup = new HashSet<string>();
         try
         {
             _allocCb = new ADL_Main_Memory_Alloc_t(AllocMem);
-            if (ADL2_Main_Control_Create(_allocCb, 1, out _ctx) != 0 || _ctx == IntPtr.Zero) return false;
+            if (ADL2_Main_Control_Create(_allocCb, 1, out _ctx) != 0 || _ctx == IntPtr.Zero) return list;
             int numAdapters = 0;
-            if (ADL2_Adapter_NumberOfAdapters_Get(_ctx, out numAdapters) != 0 || numAdapters <= 0) return false;
+            if (ADL2_Adapter_NumberOfAdapters_Get(_ctx, out numAdapters) != 0 || numAdapters <= 0) return list;
 
             for (int a = 0; a < numAdapters; a++)
             {
@@ -264,47 +398,26 @@ public class Adl2Transport : IRawDdcTransport
                 for (int d = 0; d < numDisp; d++)
                 {
                     var info = (ADLDisplayInfo)Marshal.PtrToStructure(IntPtr.Add(pDisp, d * stride), typeof(ADLDisplayInfo));
-                    if ((info.iDisplayInfoValue & 1) == 0) continue; // not connected
+                    if ((info.iDisplayInfoValue & 1) == 0) continue;
+                    int dispIdx = info.displayID.iDisplayLogicalIndex;
                     var edid = new ADLDisplayEDIDData
                     {
                         iSize = Marshal.SizeOf(typeof(ADLDisplayEDIDData)),
                         iFlag = 0, iBlockIndex = 0,
                         cEDIDData = new byte[256], iReserved = new int[4]
                     };
-                    int dispIdx = info.displayID.iDisplayLogicalIndex;
                     if (ADL2_Display_EdidData_Get(_ctx, a, dispIdx, ref edid) == 0 && edid.iEDIDSize >= 128)
                     {
-                        if (DdcPacket.ParseEdidId(edid.cEDIDData) == "SKG27AE")
-                        {
-                            _adapterIdx = a;
-                            _displayIdx = dispIdx;
-                            return true;
-                        }
+                        string id = DdcPacket.ParseEdidId(edid.cEDIDData);
+                        string physKey = info.displayID.iDisplayPhysicalAdapterIndex + ":" + info.displayID.iDisplayPhysicalIndex + ":" + id;
+                        if (dedup.Add(physKey))
+                            list.Add(new Endpoint(_ctx, a, dispIdx, "adl2:adp" + a + "/disp" + dispIdx, edid.cEDIDData));
                     }
                 }
             }
         }
-        catch { }
-        return false;
-    }
-
-    public int DdcWriteRaw(byte[] payload)
-    {
-        // Full DDC/CI write frame: [0x6E, 0x51, 0x80|len, payload..., chk]
-        byte[] body = DdcPacket.BuildWritePayload(payload);
-        byte[] pkt = new byte[body.Length + 2];
-        pkt[0] = 0x6E;
-        pkt[1] = 0x51;
-        Array.Copy(body, 0, pkt, 2, body.Length);
-        int recvLen = 0;
-        return ADL2_Display_DDCBlockAccess_Get(_ctx, _adapterIdx, _displayIdx, 0, 0, pkt.Length, pkt, ref recvLen, null);
-    }
-
-    public bool DdcReadRaw(byte[] rx)
-    {
-        byte[] readAddr = new byte[] { 0x6F };
-        int recvLen = rx.Length;
-        return ADL2_Display_DDCBlockAccess_Get(_ctx, _adapterIdx, _displayIdx, 0, 0, 1, readAddr, ref recvLen, rx) == 0;
+        catch (Exception ex) { LastError = ex.Message; }
+        return list;
     }
 
     public void Dispose()
@@ -316,9 +429,10 @@ public class Adl2Transport : IRawDdcTransport
 }
 
 // ==================== 3. INTEL IGCL (ControlLib.dll) ====================
-public class IgclTransport : IRawDdcTransport
+public class IgclProvider : IKtcDisplayProvider
 {
     public string VendorName { get { return "Intel IGCL (ControlLib.dll)"; } }
+    public string LastError { get; private set; }
 
     [DllImport("ControlLib.dll", CallingConvention = CallingConvention.Cdecl)]
     private static extern uint ctlInit(ref ctl_init_args_t pInitDesc, out IntPtr phAPIHandle);
@@ -349,8 +463,8 @@ public class IgclTransport : IRawDdcTransport
     {
         public uint Size;
         public byte Version;
-        public uint OpType;   // 1 = READ_EDID
-        public uint EdidType; // 1 = CURRENT
+        public uint OpType;
+        public uint EdidType;
         public uint EdidSize;
         public IntPtr pEdidBuf;
     }
@@ -362,20 +476,67 @@ public class IgclTransport : IRawDdcTransport
         public byte Version;
         public uint DataSize;
         public uint Address;
-        public uint OpType;   // 1 = READ, 2 = WRITE (Write requires Admin!)
+        public uint OpType;
         public uint Offset;
         public uint Flags;
         public ulong RAD;
         [MarshalAs(UnmanagedType.ByValArray, SizeConst = 128)] public byte[] Data;
     }
 
-    private IntPtr _api = IntPtr.Zero;
-    private IntPtr _disp = IntPtr.Zero;
-    private uint _i2cAddrW = 0x6E;
-    private uint _i2cAddrR = 0x6F;
-    public string LastError = "";
+    private sealed class Endpoint : IKtcDisplayEndpoint
+    {
+        private readonly IntPtr _disp;
+        private readonly uint _addrW;
+        private readonly uint _addrR;
 
-    private bool TryReadEdidViaI2c(IntPtr disp, uint addr, out byte[] edid)
+        public string BackendName { get { return "Intel IGCL (ControlLib.dll)"; } }
+        public string OutputKey { get; private set; }
+        public string EdidId { get; private set; }
+        public string EdidSummary { get; private set; }
+
+        public Endpoint(IntPtr disp, uint addrW, uint addrR, string key, byte[] edid)
+        {
+            _disp = disp; _addrW = addrW; _addrR = addrR;
+            OutputKey = key;
+            EdidId = DdcPacket.ParseEdidId(edid);
+            EdidSummary = DdcPacket.ParseEdidSummary(edid);
+        }
+
+        public int DdcWriteRaw(byte[] payload)
+        {
+            byte[] tx = DdcPacket.BuildWritePayload(payload);
+            byte[] data = new byte[128];
+            Array.Copy(tx, data, Math.Min(tx.Length, 128));
+            var args = new ctl_i2c_access_args_t
+            {
+                Size = (uint)Marshal.SizeOf(typeof(ctl_i2c_access_args_t)),
+                Version = 0, DataSize = (uint)tx.Length,
+                Address = _addrW, OpType = 2, Offset = 0x51, Flags = 2, RAD = 0, Data = data
+            };
+            uint res = ctlI2CAccess(_disp, ref args);
+            if (res == 0x40000006)
+                Console.WriteLine("  [Intel IGCL] INSUFFICIENT_PERMISSIONS (0x40000006): Run PowerShell as Administrator!");
+            return (int)res;
+        }
+
+        public bool DdcReadRaw(byte[] rx)
+        {
+            var args = new ctl_i2c_access_args_t
+            {
+                Size = (uint)Marshal.SizeOf(typeof(ctl_i2c_access_args_t)),
+                Version = 0, DataSize = (uint)Math.Min(rx.Length, 128),
+                Address = _addrR, OpType = 1, Offset = 0x00, Flags = 0, RAD = 0, Data = new byte[128]
+            };
+            uint res = ctlI2CAccess(_disp, ref args);
+            if (res != 0) return false;
+            Array.Copy(args.Data, rx, Math.Min(rx.Length, 128));
+            return true;
+        }
+    }
+
+    private IntPtr _api = IntPtr.Zero;
+
+    private static bool TryReadEdidViaI2c(IntPtr disp, uint addr, out byte[] edid)
     {
         edid = new byte[128];
         var args = new ctl_i2c_access_args_t
@@ -392,8 +553,9 @@ public class IgclTransport : IRawDdcTransport
         return false;
     }
 
-    public bool TryBindSkg27ae()
+    public List<IKtcDisplayEndpoint> EnumerateDisplays()
     {
+        var list = new List<IKtcDisplayEndpoint>();
         try
         {
             var initArgs = new ctl_init_args_t
@@ -402,11 +564,11 @@ public class IgclTransport : IRawDdcTransport
                 Version = 0, AppVersion = 0x00010000, flags = 0, ApplicationUID = new byte[16]
             };
             uint res = ctlInit(ref initArgs, out _api);
-            if (res != 0 || _api == IntPtr.Zero) { LastError = "ctlInit=0x" + res.ToString("X8"); return false; }
+            if (res != 0 || _api == IntPtr.Zero) { LastError = "ctlInit=0x" + res.ToString("X8"); return list; }
 
             uint devCount = 0;
             res = ctlEnumerateDevices(_api, ref devCount, null);
-            if (res != 0 || devCount == 0) { LastError = "enumDev=0x" + res.ToString("X8") + " cnt=" + devCount; return false; }
+            if (res != 0 || devCount == 0) { LastError = "enumDev=0x" + res.ToString("X8") + " cnt=" + devCount; return list; }
             IntPtr[] devs = new IntPtr[devCount];
             ctlEnumerateDevices(_api, ref devCount, devs);
 
@@ -420,7 +582,7 @@ public class IgclTransport : IRawDdcTransport
                 for (uint d = 0; d < outCount; d++)
                 {
                     byte[] edidBuf = null;
-                    // Method A: ctlEdidManagement (try EdidType 1=CURRENT and 2=MONITOR)
+                    uint addrW = 0x6E, addrR = 0x6F;
                     foreach (uint et in new uint[] { 1u, 2u, 0u })
                     {
                         var edidArgs = new ctl_edid_management_args_t
@@ -428,8 +590,7 @@ public class IgclTransport : IRawDdcTransport
                             Size = (uint)Marshal.SizeOf(typeof(ctl_edid_management_args_t)),
                             Version = 0, OpType = 1, EdidType = et, EdidSize = 0, pEdidBuf = IntPtr.Zero
                         };
-                        uint er = ctlEdidManagement(outs[d], ref edidArgs);
-                        if (er == 0 && edidArgs.EdidSize >= 128)
+                        if (ctlEdidManagement(outs[d], ref edidArgs) == 0 && edidArgs.EdidSize >= 128)
                         {
                             byte[] buf = new byte[edidArgs.EdidSize];
                             GCHandle hBuf = GCHandle.Alloc(buf, GCHandleType.Pinned);
@@ -440,57 +601,20 @@ public class IgclTransport : IRawDdcTransport
                             }
                             finally { hBuf.Free(); }
                         }
-                        else LastError += " out[" + d + "]edid(t" + et + ")=0x" + er.ToString("X8");
                     }
-                    // Method B: Direct I2C EDID read (0xA0 = 8-bit, 0x50 = 7-bit)
                     if (edidBuf == null)
                     {
                         byte[] b;
-                        if (TryReadEdidViaI2c(outs[d], 0xA0, out b)) { edidBuf = b; _i2cAddrW = 0x6E; _i2cAddrR = 0x6F; }
-                        else if (TryReadEdidViaI2c(outs[d], 0x50, out b)) { edidBuf = b; _i2cAddrW = 0x37; _i2cAddrR = 0x37; }
+                        if (TryReadEdidViaI2c(outs[d], 0xA0, out b)) { edidBuf = b; addrW = 0x6E; addrR = 0x6F; }
+                        else if (TryReadEdidViaI2c(outs[d], 0x50, out b)) { edidBuf = b; addrW = 0x37; addrR = 0x37; }
                     }
                     if (edidBuf != null)
-                    {
-                        string id = DdcPacket.ParseEdidId(edidBuf);
-                        LastError += " out[" + d + "]=" + id;
-                        if (id == "SKG27AE") { _disp = outs[d]; return true; }
-                    }
+                        list.Add(new Endpoint(outs[d], addrW, addrR, "igcl:dev" + i + "/out" + d, edidBuf));
                 }
             }
-            if (LastError == "") LastError = "No SKG27AE among " + devCount + " Intel dev(s)";
         }
         catch (Exception ex) { LastError = ex.GetType().Name + ": " + ex.Message; }
-        return false;
-    }
-
-    public int DdcWriteRaw(byte[] payload)
-    {
-        byte[] tx = DdcPacket.BuildWritePayload(payload);
-        byte[] data = new byte[128];
-        Array.Copy(tx, data, Math.Min(tx.Length, 128));
-        var args = new ctl_i2c_access_args_t
-        {
-            Size = (uint)Marshal.SizeOf(typeof(ctl_i2c_access_args_t)),
-            Version = 0, DataSize = (uint)tx.Length,
-            Address = _i2cAddrW, OpType = 2, Offset = 0x51, Flags = 2, RAD = 0, Data = data
-        };
-        uint res = ctlI2CAccess(_disp, ref args);
-        if (res != 0) Console.WriteLine("  [Intel IGCL] Write res=0x" + res.ToString("X8") + (res == 0x40000006 ? " (Run as Admin!)" : ""));
-        return (int)res;
-    }
-
-    public bool DdcReadRaw(byte[] rx)
-    {
-        var args = new ctl_i2c_access_args_t
-        {
-            Size = (uint)Marshal.SizeOf(typeof(ctl_i2c_access_args_t)),
-            Version = 0, DataSize = (uint)Math.Min(rx.Length, 128),
-            Address = _i2cAddrR, OpType = 1, Offset = 0x00, Flags = 0, RAD = 0, Data = new byte[128]
-        };
-        uint res = ctlI2CAccess(_disp, ref args);
-        if (res != 0) { Console.WriteLine("  [Intel IGCL] Read res=0x" + res.ToString("X8")); return false; }
-        Array.Copy(args.Data, rx, Math.Min(rx.Length, 128));
-        return true;
+        return list;
     }
 
     public void Dispose()
@@ -511,12 +635,13 @@ public class KtcHspControl
     private const uint REG_SC1_HSP_RATIO  = 0x0015230E;
     private const uint REG_SC1_HSP_FILTER = 0x00152316;
 
-    private static bool VerifyHandshake(IRawDdcTransport t)
+    private static bool VerifyHandshake(IKtcDisplayEndpoint t, int attempts)
     {
         byte[] rx = new byte[10];
-        for (int a = 0; a < 4; a++)
+        for (int a = 0; a < attempts; a++)
         {
             if (a > 0) Thread.Sleep(120);
+            Array.Clear(rx, 0, rx.Length);
             if (t.DdcWriteRaw(new byte[] { 0xCC, 0xF1 }) != 0) continue;
             Thread.Sleep(80);
             if (!t.DdcReadRaw(rx)) continue;
@@ -529,26 +654,30 @@ public class KtcHspControl
         return false;
     }
 
-    private static int ReadRiuByte(IRawDdcTransport t, uint addr)
+    private static int ReadRiuByte(IKtcDisplayEndpoint t, uint addr)
     {
         byte[] cmd = new byte[] { 0xCC, 0xA8, (byte)(addr >> 24), (byte)(addr >> 16), (byte)(addr >> 8), (byte)(addr & 0xFF) };
         byte[] rx = new byte[8];
+        int[] backoffs = new int[] { 0, 120, 160, 220, 300, 400, 500 };
         int lastErr = -1;
-        for (int a = 0; a < 5; a++)
+        for (int a = 0; a < backoffs.Length; a++)
         {
-            if (a > 0) Thread.Sleep(120);
+            if (a == 3) VerifyHandshake(t, 1);
+            if (backoffs[a] > 0) Thread.Sleep(backoffs[a]);
+            Array.Clear(rx, 0, rx.Length);
             if (t.DdcWriteRaw(cmd) != 0) { lastErr = -1; continue; }
             Thread.Sleep(80);
             if (!t.DdcReadRaw(rx)) { lastErr = -2; continue; }
             if (rx[0] != 0x6E || rx[1] != 0x81) { lastErr = -3; continue; }
             byte chk = (byte)(0x50 ^ rx[0] ^ rx[1] ^ rx[2]);
             if (rx[3] != chk) { lastErr = -4; continue; }
+            Thread.Sleep(25);
             return rx[2];
         }
         return lastErr;
     }
 
-    private static bool TryReadU32LE(IRawDdcTransport t, uint baseAddr, out uint val)
+    private static bool TryReadU32LE(IKtcDisplayEndpoint t, uint baseAddr, out uint val)
     {
         val = 0;
         for (uint i = 0; i < 4; i++)
@@ -560,7 +689,7 @@ public class KtcHspControl
         return true;
     }
 
-    private static int SetAndVerify(IRawDdcTransport t, uint addr, byte val)
+    private static int SetAndVerify(IKtcDisplayEndpoint t, uint addr, byte val)
     {
         byte[] cmd = new byte[] { 0xCC, 0xA7, (byte)(addr >> 24), (byte)(addr >> 16), (byte)(addr >> 8), (byte)(addr & 0xFF), val };
         int rb = -1;
@@ -577,94 +706,128 @@ public class KtcHspControl
 
     private static string FmtByte(int v) { return v >= 0 ? "0x" + v.ToString("X2") : "ERR(" + v + ")"; }
 
-    public static void Run(string mode)
+    private static int ProcessDisplay(IKtcDisplayEndpoint active, string mode, bool multiMode)
     {
-        var igcl = new IgclTransport();
-        IRawDdcTransport[] candidates = new IRawDdcTransport[]
+        Console.WriteLine("Backend: " + active.BackendName + " [" + active.OutputKey + "] (EDID locked: " + active.EdidSummary + ")");
+        if (!VerifyHandshake(active, 4))
         {
-            new NvApiTransport(),
-            new Adl2Transport(),
-            igcl
-        };
-
-        IRawDdcTransport active = null;
-        foreach (var c in candidates)
-        {
-            if (c.TryBindSkg27ae()) { active = c; break; }
-            c.Dispose();
+            Console.WriteLine("ERROR: MStar 0xCC 0xF1 handshake failed (check Admin rights on Intel or cable/driver).");
+            return 2;
         }
-        if (active == null)
+        Thread.Sleep(20);
+
+        uint hsp0 = 0, vsp0 = 0, hsp1 = 0;
+        bool okRatio = TryReadU32LE(active, REG_SC0_HSP_RATIO, out hsp0)
+                    && TryReadU32LE(active, REG_SC0_VSP_RATIO, out vsp0)
+                    && TryReadU32LE(active, REG_SC1_HSP_RATIO, out hsp1);
+        int f0 = ReadRiuByte(active, REG_SC0_HSP_FILTER);
+        int f1 = ReadRiuByte(active, REG_SC1_HSP_FILTER);
+        Console.WriteLine("SC0(L): HSP=0x" + hsp0.ToString("X8") + " VSP=0x" + vsp0.ToString("X8") + " Filter=" + FmtByte(f0));
+        Console.WriteLine("SC1(R): HSP=0x" + hsp1.ToString("X8") + " Filter=" + FmtByte(f1));
+
+        bool isDualModeFhd = okRatio && hsp0 == 0x01080000 && vsp0 == 0x00000000 && hsp1 == 0x01080000;
+
+        if (mode == "status")
         {
-            Console.WriteLine("SKG27AE not found on NVIDIA NVAPI, AMD ADL2, or Intel IGCL.");
-            if (!string.IsNullOrEmpty(igcl.LastError)) Console.WriteLine("  Intel IGCL detail: " + igcl.LastError);
-            return;
+            if (!okRatio) { Console.WriteLine("State: RATIO_READ_ERR"); return 2; }
+            if (!isDualModeFhd) Console.WriteLine("State: Not in 1920x1080 Dual-Mode (e.g. 4K 160 Hz)");
+            else if (f0 == 0x00 && f1 == 0x00) Console.WriteLine("State: Native 2x2 Integer Scaling ACTIVE (SC0=0x00, SC1=0x00)");
+            else if (f0 == 0x03 && f1 == 0x03) Console.WriteLine("State: Stock Bilinear (SC0=0x03, SC1=0x03)");
+            else Console.WriteLine("State: Mixed (SC0=" + FmtByte(f0) + ", SC1=" + FmtByte(f1) + ")");
+            return 0;
         }
 
-        using (active)
+        if (!isDualModeFhd)
         {
-            Console.WriteLine("Backend: " + active.VendorName + " (EDID locked: SKG27AE)");
-            if (!VerifyHandshake(active))
+            if (multiMode) { Console.WriteLine("Skipped: not in 1920x1080 Dual-Mode."); return 1; }
+            Console.WriteLine("Refused: switch monitor to 1920x1080 Dual-Mode first (expected SC0/SC1 HSP=0x01080000, VSP=0x00000000).");
+            return 2;
+        }
+
+        if (mode == "on")
+        {
+            int a0 = SetAndVerify(active, REG_SC0_HSP_FILTER, 0x00);
+            int a1 = SetAndVerify(active, REG_SC1_HSP_FILTER, 0x00);
+            Console.WriteLine("Set 0x00 (Bypass/Nearest) on BOTH halves. Readback: SC0(L)=" + FmtByte(a0) + " SC1(R)=" + FmtByte(a1));
+            return (a0 == 0x00 && a1 == 0x00) ? 0 : 2;
+        }
+        else if (mode == "off")
+        {
+            int a0 = SetAndVerify(active, REG_SC0_HSP_FILTER, 0x03);
+            int a1 = SetAndVerify(active, REG_SC1_HSP_FILTER, 0x03);
+            Console.WriteLine("Restored 0x03 (Bilinear) on BOTH halves. Readback: SC0(L)=" + FmtByte(a0) + " SC1(R)=" + FmtByte(a1));
+            return (a0 == 0x03 && a1 == 0x03) ? 0 : 2;
+        }
+        else if (mode == "test")
+        {
+            Console.WriteLine("Writing 0x00 to BOTH SC0(L) & SC1(R) for 7 seconds...");
+            int d0 = SetAndVerify(active, REG_SC0_HSP_FILTER, 0x00);
+            int d1 = SetAndVerify(active, REG_SC1_HSP_FILTER, 0x00);
+            Console.WriteLine("Readback DURING: SC0(L)=" + FmtByte(d0) + " SC1(R)=" + FmtByte(d1));
+            Thread.Sleep(7000);
+            int r0 = SetAndVerify(active, REG_SC0_HSP_FILTER, 0x03);
+            int r1 = SetAndVerify(active, REG_SC1_HSP_FILTER, 0x03);
+            Console.WriteLine("Restored 0x03. Readback AFTER: SC0(L)=" + FmtByte(r0) + " SC1(R)=" + FmtByte(r1));
+            return (d0 == 0x00 && d1 == 0x00 && r0 == 0x03 && r1 == 0x03) ? 0 : 2;
+        }
+        return 0;
+    }
+
+    public static int Run(string mode, string requestedOutput, bool applyAll)
+    {
+        var igcl = new IgclProvider();
+        var providers = new IKtcDisplayProvider[] { new NvApiProvider(), new Adl2Provider(), igcl };
+        try
+        {
+            var matches = new List<IKtcDisplayEndpoint>();
+            foreach (var p in providers)
             {
-                Console.WriteLine("ERROR: MStar 0xCC 0xF1 handshake failed (check Admin rights on Intel or cable/driver).");
-                return;
-            }
-
-            uint hsp0 = 0, vsp0 = 0, hsp1 = 0;
-            bool okRatio = TryReadU32LE(active, REG_SC0_HSP_RATIO, out hsp0)
-                        && TryReadU32LE(active, REG_SC0_VSP_RATIO, out vsp0)
-                        && TryReadU32LE(active, REG_SC1_HSP_RATIO, out hsp1);
-            int f0 = ReadRiuByte(active, REG_SC0_HSP_FILTER);
-            int f1 = ReadRiuByte(active, REG_SC1_HSP_FILTER);
-            Console.WriteLine("SC0(L): HSP=0x" + hsp0.ToString("X8") + " VSP=0x" + vsp0.ToString("X8") + " Filter=" + FmtByte(f0));
-            Console.WriteLine("SC1(R): HSP=0x" + hsp1.ToString("X8") + " Filter=" + FmtByte(f1));
-
-            bool isDualModeFhd = okRatio && hsp0 == 0x01080000 && vsp0 == 0x00000000 && hsp1 == 0x01080000;
-
-            if (mode == "status")
-            {
-                if (!okRatio) Console.WriteLine("State: RATIO_READ_ERR");
-                else if (!isDualModeFhd) Console.WriteLine("State: Not in 1920x1080 Dual-Mode (e.g. 4K 160 Hz)");
-                else if (f0 == 0x00 && f1 == 0x00) Console.WriteLine("State: Native 2x2 Integer Scaling ACTIVE (SC0=0x00, SC1=0x00)");
-                else if (f0 == 0x03 && f1 == 0x03) Console.WriteLine("State: Stock Bilinear (SC0=0x03, SC1=0x03)");
-                else Console.WriteLine("State: Mixed (SC0=" + FmtByte(f0) + ", SC1=" + FmtByte(f1) + ")");
-                return;
-            }
-
-            if (mode == "on" || mode == "test")
-            {
-                if (!isDualModeFhd)
+                foreach (var ep in p.EnumerateDisplays())
                 {
-                    Console.WriteLine("Refused: switch monitor to 1920x1080 Dual-Mode first (expected SC0/SC1 HSP=0x01080000, VSP=0x00000000).");
-                    return;
+                    if (!string.Equals(ep.EdidId, DdcPacket.TARGET_EDID_ID, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!string.IsNullOrWhiteSpace(requestedOutput) && !string.Equals(ep.OutputKey, requestedOutput.Trim(), StringComparison.OrdinalIgnoreCase)) continue;
+                    matches.Add(ep);
                 }
             }
 
-            if (mode == "on")
+            if (matches.Count == 0)
             {
-                int a0 = SetAndVerify(active, REG_SC0_HSP_FILTER, 0x00);
-                int a1 = SetAndVerify(active, REG_SC1_HSP_FILTER, 0x00);
-                Console.WriteLine("Set 0x00 (Bypass/Nearest) on BOTH halves. Readback: SC0(L)=" + FmtByte(a0) + " SC1(R)=" + FmtByte(a1));
+                Console.WriteLine("SKG27AE not found on NVIDIA NVAPI, AMD ADL2, or Intel IGCL" + (!string.IsNullOrWhiteSpace(requestedOutput) ? " for -Output '" + requestedOutput + "'" : "") + ".");
+                if (!string.IsNullOrEmpty(igcl.LastError)) Console.WriteLine("  Intel IGCL detail: " + igcl.LastError);
+                return 1;
             }
-            else if (mode == "off")
+
+            if (matches.Count > 1 && !applyAll)
             {
-                int a0 = SetAndVerify(active, REG_SC0_HSP_FILTER, 0x03);
-                int a1 = SetAndVerify(active, REG_SC1_HSP_FILTER, 0x03);
-                Console.WriteLine("Restored 0x03 (Bilinear) on BOTH halves. Readback: SC0(L)=" + FmtByte(a0) + " SC1(R)=" + FmtByte(a1));
+                Console.WriteLine("Multiple SKG27AE monitors found (" + matches.Count + "). Pick ONE with -Output <key>, or pass -All to apply to all active Dual-Mode displays:");
+                foreach (var ep in matches)
+                    Console.WriteLine("  -Output " + ep.OutputKey + "  |  " + ep.BackendName + ": " + ep.EdidSummary);
+                return 1;
             }
-            else if (mode == "test")
+
+            if (matches.Count == 1 && !applyAll)
+                return ProcessDisplay(matches[0], mode, false) == 0 ? 0 : 1;
+
+            int okCount = 0, skipCount = 0, errCount = 0;
+            for (int i = 0; i < matches.Count; i++)
             {
-                Console.WriteLine("Writing 0x00 to BOTH SC0(L) & SC1(R) for 7 seconds...");
-                int d0 = SetAndVerify(active, REG_SC0_HSP_FILTER, 0x00);
-                int d1 = SetAndVerify(active, REG_SC1_HSP_FILTER, 0x00);
-                Console.WriteLine("Readback DURING: SC0(L)=" + FmtByte(d0) + " SC1(R)=" + FmtByte(d1));
-                Thread.Sleep(7000);
-                int r0 = SetAndVerify(active, REG_SC0_HSP_FILTER, 0x03);
-                int r1 = SetAndVerify(active, REG_SC1_HSP_FILTER, 0x03);
-                Console.WriteLine("Restored 0x03. Readback AFTER: SC0(L)=" + FmtByte(r0) + " SC1(R)=" + FmtByte(r1));
+                if (i > 0) Console.WriteLine();
+                int r = ProcessDisplay(matches[i], mode, true);
+                if (r == 0) okCount++;
+                else if (r == 1) skipCount++;
+                else errCount++;
             }
+            if (matches.Count > 1)
+                Console.WriteLine("\nSummary (-All): applied/checked=" + okCount + ", skipped(not Dual-Mode)=" + skipCount + ", errors=" + errCount);
+            return mode == "status" ? (errCount == 0 ? 0 : 1) : (okCount > 0 && errCount == 0 ? 0 : 1);
+        }
+        finally
+        {
+            foreach (var p in providers) p.Dispose();
         }
     }
 }
 "@
 Add-Type -TypeDefinition $code
-[KtcHspControl]::Run($Mode)
+$rc = [KtcHspControl]::Run($Mode, $Output, [bool]$All)
+exit $rc
