@@ -16,6 +16,8 @@ settings.json
 # Build artifacts & IDE files
 bin/
 obj/
+_test_*/
+app/dist/
 .vs/
 .idea/
 *.user

@@ -24,6 +24,7 @@ Many Dual-Mode monitors (`4K 160 / FHD 320`, `5K 165 / QHD 330`, `QHD 540 / HD 7
 | **KTC M27P6S** | `4K 160` / `FHD 320` | `MT9802` (`MST9U6`, 2-pipe) | `SKG27AE` | **Live Verified** | [Guide](monitors/ktc-m27p6s/DUALMODE_INTEGER_SCALING_GUIDE.md) · [Script](monitors/ktc-m27p6s/ktc_hsp_integer.ps1) | [EUR-1.0.2](monitors/ktc-m27p6s/FIRMWARE_RE_EUR_1.0.2.md) |
 | **KTC M27P6** | `4K 160` / `FHD 320` | `MT9801` (`MST9U6`, 1-pipe) | `SKG2774` | **Live Verified** | [Guide](monitors/ktc-m27p6/M27P6_INTEGER_SCALING_FIX_ANALYSIS.md) · [Daily](monitors/ktc-m27p6/m27p6_hsp_integer.ps1) · [Diag](monitors/ktc-m27p6/m27p6_hsp_integer_diag.ps1) | [USA-1.0.8](monitors/ktc-m27p6/FIRMWARE_RE_M27P6_USA_1.0.8.md) |
 | **Titan Army P275MV Plus** | `4K 160` / `FHD 320` | `MT9802` (`MST9U6`, 1-pipe) | `LHC907D` | **Live Verified** | [Guide](monitors/titan-army-p275mv-plus/DUALMODE_INTEGER_SCALING_GUIDE.md) · [Daily](monitors/titan-army-p275mv-plus/titan_p275mv_plus_hsp_integer.ps1) · [Diag](monitors/titan-army-p275mv-plus/titan_p275mv_plus_hsp_integer_diag.ps1) | [M001](monitors/titan-army-p275mv-plus/FIRMWARE_RE_M001.md) |
+| **Unlisted MediaTek `MST9U6`** | Hybrid `2×` Dual-Mode | `MT9801` / `MT9802` (`SC0..SC3`) | *Any* | Experimental | [Universal Script & Scanner](tools/mst9u6-universal/README.md) | [MStar `0xCC`](platforms/mediatek-mstar-cc.md) |
 | **LG UltraGear+ 27GM950B** | `5K 165` / `QHD 330` | `MT9811` (`MST9U7`, 4-pipe) | `GSM5CFA`/`B` | Static RE | [Guide](monitors/lg-27gm950b/DUALMODE_QHD_330HZ_INTEGER_SCALING_GUIDE.md) | [V3.6.0](monitors/lg-27gm950b/FIRMWARE_RE_V3.6.0.md) |
 | **ASUS ROG PG27AQWP-W** | `QHD 540` / `720p 720` | `RTD2739` (2-pipe `M1+S2`) | `AUS274D`/`F` | Static RE | [Guide](monitors/asus-pg27aqwp-w/DFR_720P_720HZ_INTEGER_SCALING_GUIDE.md) | [MCM107](monitors/asus-pg27aqwp-w/FIRMWARE_RE_MCM107.md) |
 
@@ -51,11 +52,36 @@ Test pattern: [tanalin.com/_x/dual-mode-monitor-test/](https://tanalin.com/_x/du
 
 ---
 
+## Windows GUI & CLI App (Integer Scaling Fix)
+
+Don't want to run PowerShell scripts manually? Download **`DualModeScaler-win-x64.zip`** from [**GitHub Releases**](https://github.com/DenSwitch/dualmode-integer-scaling-re/releases/latest) (source & docs in [**`app/`**](app/README.md), ~350 KB single-file `.NET 6.0` WPF + CLI) — supports all **Live Verified** monitors above plus universal read-only scans:
+
+- **One-click controls:** **Enable Crisp 2×2**, **Preview (7s)** with auto-restore, **Restore Stock**, and multi-monitor **Enable on All Dual-Mode**.
+- **Event-driven Auto-Apply & System Tray:** Re-applies automatically on Dual-Mode switch (`WM_DISPLAYCHANGE`), monitor wake (`GUID_CONSOLE_DISPLAY_STATE`), and PC resume — with zero background I2C polling, tray minimize options, and auto-updating Windows startup.
+- **Universal Scans:** Read-only scanner for unlisted monitors with one-click **Copy GitHub Report** and optional Experimental mode.
+- **Easy PR Architecture:** Adding a new verified monitor or scaler family takes one driver file + one line in the registry — see [`app/ADDING_A_MONITOR.md`](app/ADDING_A_MONITOR.md).
+
+<details>
+<summary>App Screenshots (Scaling Control, Universal Scans &amp; App Settings)</summary>
+
+**Scaling Control &amp; Automation:**
+![Integer Scaling Fix — Scaling Control](app/images/preview_control.png)
+
+**Universal Scans:**
+![Integer Scaling Fix — Universal Scans](app/images/preview_universal_scans.png)
+
+**App Settings:**
+![Integer Scaling Fix — App Settings](app/images/preview_app_settings.png)
+
+</details>
+
+---
+
 ## Quick Start (Windows PowerShell Scripts)
 
-For monitors that already have a standalone `.ps1` script (**KTC M27P6S**, **KTC M27P6**, **Titan Army P275MV Plus**):
+For any monitor marked **Live Verified** in the table above:
 
-1. Switch the monitor into **Dual-Mode** (e.g. `1920×1080 @ 320 Hz`).
+1. Switch the monitor into **Dual-Mode**.
 2. Run a **strictly read-only diagnostic check** first (zero writes):
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\monitors\<model>\<script>.ps1 -Mode status
@@ -68,12 +94,20 @@ For monitors that already have a standalone `.ps1` script (**KTC M27P6S**, **KTC
    powershell -ExecutionPolicy Bypass -File .\monitors\<model>\<script>.ps1 -Mode off
    ```
 
+### Multi-Monitor / Identical Monitors Support
+All scripts support multi-monitor setups (including multiple identical units sharing the same EDID):
+- `-Output <output_key>` — target one specific physical GPU output (shown alongside EDID `SN=...` when duplicates are found, e.g. `nvapi:gpu0/outX`, `adl2:adp0/dispX`, or `igcl:dev0/outX`).
+- `-All` — check/apply across every matching monitor currently in Dual-Mode (safely skips monitors in native mode).
+
+### Universal MediaTek `MST9U6` (`MT9801` / `MT9802`) Script
+If you own multiple MediaTek `MST9U6` Dual-Mode monitors (or want to safely test an unlisted `MT9801`/`MT9802` Dual-Mode monitor), see [**`tools/mst9u6-universal/`**](tools/mst9u6-universal/README.md):
+- Built-in whitelist for all verified `MST9U6` monitors above, with automatic single/dual-pipe detection (`SC0..SC3`).
+- Read-only `-Mode scan` discovery + 5-layer safety interlock (`-EdidId <ID> -Experimental` required for unlisted monitors).
+
 ### Script Convention (Daily vs Diagnostic)
-To keep everyday toggling clean while still making troubleshooting easy, monitors are moving to a **two-script convention**:
+To keep everyday toggling clean while still making troubleshooting easy, verified monitors follow a **two-script convention** (where applicable):
 - **`<model>_hsp_integer.ps1`** — **Daily-use script** (concise output, fast toggle for shortcuts / scripts).
 - **`<model>_hsp_integer_diag.ps1`** — **Diagnostic script** (verbose output: all connected EDIDs, raw handshake / protocol version replies, and full register dumps — use this for first-time verification on a new firmware/revision or bug reports).
-
-Currently **KTC M27P6** and **Titan Army P275MV Plus** already ship both; other scripts will follow the same split as they get verified.
 
 For a full Windows GUI + CLI app specifically for **KTC M27P6S** (with auto-apply on mode switch and presets), see [**KTC-M27P6S-Control-Center**](https://github.com/DenSwitch/KTC-M27P6S-Control-Center).
 
@@ -87,6 +121,12 @@ dualmode-integer-scaling-re/
 ├── CONTRIBUTING.md                            # How to share read-only test results or new research
 ├── .github/ISSUE_TEMPLATE/
 │   └── verification-report.md                 # Template for hardware verification reports
+├── app/                                       # Windows GUI + CLI utility (Integer Scaling Fix / DualModeScaler.exe)
+│   ├── README.md                              # App user guide, CLI flags & build instructions
+│   ├── ADDING_A_MONITOR.md                    # 1-file Pull Request guide for new monitors/scalers
+│   ├── Core/                                  # Multi-GPU raw I2C transport, driver interface & registry
+│   ├── Drivers/                               # Verified monitor drivers + universal scaler scanners
+│   └── Services/                              # Settings, tray, Windows startup & CLI runner
 ├── platforms/                                 # Shared scaler transport & protocol references
 │   ├── mediatek-mstar-cc.md                   # MStar DDC_CMD 0xCC (0xF1 / 0xA8 / 0xA7) across MT9801/02/11
 │   └── realtek-debug-mode.md                  # Realtek _DEBUG_MODE (0x6E/0x71 → 0x6A, 0x3A/0x3B) on RTD2739
@@ -97,6 +137,7 @@ dualmode-integer-scaling-re/
 │   ├── lg-27gm950b/                           # Static RE (4-pipe MT9811, 5K/QHD 330Hz)
 │   └── asus-pg27aqwp-w/                       # Static RE (RTD2739 128B H-SU Nearest-Neighbor RAM upload)
 └── tools/
+    ├── mst9u6-universal/                      # Universal MST9U6 (MT9801/MT9802) script + scanner
     ├── test_1080p_integer.png                 # Local 1080p line/checkerboard test pattern
     └── show_1080p_test.ps1                    # Borderless 1:1 pattern viewer helper
 ```

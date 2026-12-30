@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net6.0-windows</TargetFramework>
+    <AssemblyName>DualModeScaler</AssemblyName>
+    <RootNamespace>DualModeScaler</RootNamespace>
+    <Nullable>enable</Nullable>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <Version>1.0.0</Version>
+    <AssemblyTitle>Integer Scaling Fix</AssemblyTitle>
+    <Product>Integer Scaling Fix</Product>
+    <Authors>DenSwitch</Authors>
+    <Company>DenSwitch</Company>
+    <Copyright>Copyright (c) 2026 DenSwitch</Copyright>
+    <Description>Volatile 2x2 integer scaling fix for Dual-Mode monitors</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="app.ico" />
+  </ItemGroup>
+
+</Project>
